@@ -210,6 +210,77 @@ void test_idempotent_graceful_shutdown_drains() {
     std::cout << "[PASS] idempotent graceful shutdown drains pending and rejects new work\n";
 }
 
+void test_batch_submission_and_bounded_backpressure() {
+    constexpr std::size_t kMaxQueue = 6;
+    WorkStealingPool pool(2, kMaxQueue);
+
+    std::atomic<int> blockers_started{0};
+    std::atomic<bool> release{false};
+    std::atomic<std::size_t> executed{0};
+
+    for (int i = 0; i < 2; ++i) {
+        assert(pool.try_post([&] {
+            blockers_started.fetch_add(1, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }));
+    }
+
+    const auto start_deadline = std::chrono::steady_clock::now() + 2s;
+    while (blockers_started.load(std::memory_order_acquire) < 2 &&
+           std::chrono::steady_clock::now() < start_deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    assert(blockers_started.load(std::memory_order_acquire) == 2);
+    assert(pool.pending_tasks() == 0);
+
+    std::vector<WorkStealingPool::Task> batch;
+    batch.reserve(10);
+    for (int i = 0; i < 10; ++i) {
+        batch.emplace_back([&executed] {
+            executed.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    const std::size_t accepted = pool.try_post_batch(batch);
+    assert(accepted == kMaxQueue);
+    assert(pool.pending_tasks() == kMaxQueue);
+
+    // Queue is at capacity: additional non-blocking submission must be rejected.
+    assert(!pool.try_post([&executed] {
+        executed.fetch_add(1, std::memory_order_relaxed);
+    }));
+
+    release.store(true, std::memory_order_release);
+    const auto drain_deadline = std::chrono::steady_clock::now() + 2s;
+    while (pool.completed_tasks() < kMaxQueue + 2 &&
+           std::chrono::steady_clock::now() < drain_deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    assert(executed.load() == kMaxQueue);
+    assert(pool.pending_tasks() == 0);
+
+    // After draining, capacity must be fully reclaimed.
+    std::vector<WorkStealingPool::Task> batch2;
+    batch2.reserve(kMaxQueue);
+    for (std::size_t i = 0; i < kMaxQueue; ++i) {
+        batch2.emplace_back([&executed] {
+            executed.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    assert(pool.try_post_batch(batch2) == kMaxQueue);
+
+    pool.shutdown();
+    assert(executed.load() == kMaxQueue * 2);
+    assert(pool.completed_tasks() == kMaxQueue * 2 + 2);
+
+    std::vector<WorkStealingPool::Task> rejected_batch;
+    rejected_batch.emplace_back([] {});
+    assert(pool.try_post_batch(rejected_batch) == 0);
+
+    std::cout << "[PASS] try_post_batch and max_queue_size bounded backpressure\n";
+}
+
 }  // namespace
 
 int main() {
@@ -217,6 +288,7 @@ int main() {
     test_skewed_burst_work_stealing();
     test_move_only_and_exception_propagation();
     test_idempotent_graceful_shutdown_drains();
+    test_batch_submission_and_bounded_backpressure();
     std::cout << "All work_stealing_pool tests passed.\n";
     return 0;
 }

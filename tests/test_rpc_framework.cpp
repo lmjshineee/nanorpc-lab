@@ -357,6 +357,141 @@ void test_timeout_and_auto_retry(KvService_Stub& stub) {
     std::cout << "[PASS] Timeout + automatic retry recovery and terminal timeout\n";
 }
 
+void test_work_stealing_rpc_server() {
+    std::promise<EventLoop*> base_ready;
+    auto base_ready_fut = base_ready.get_future();
+    std::thread base_thread([&base_ready] {
+        EventLoop loop;
+        base_ready.set_value(&loop);
+        loop.loop();
+    });
+    EventLoop* base_loop = base_ready_fut.get();
+
+    // Case 1: High-concurrency multiplexed RPCs on WorkStealingPool worker executor.
+    {
+        RpcServerOptions server_opts;
+        server_opts.listen_ip = "127.0.0.1";
+        server_opts.listen_port = 0;
+        server_opts.io_threads = 2;
+        server_opts.worker_threads = 4;
+        server_opts.worker_pool_type = nanorpc::rpc::WorkerPoolType::kWorkStealingPool;
+        server_opts.enable_crc = true;
+
+        KvServiceImpl service;
+        RpcServer server(base_loop, server_opts);
+        server.register_service(&service);
+        server.start();
+
+        ConnPoolOptions pool_opts;
+        pool_opts.pool_size = 2;
+        pool_opts.io_threads = 1;
+        pool_opts.connect_timeout_ms = 1000;
+        pool_opts.heartbeat_interval_ms = 80;
+        pool_opts.enable_crc = true;
+
+        NanoRpcChannel channel("127.0.0.1", server.port(), pool_opts);
+        KvService_Stub stub(&channel);
+
+        test_rpc_put_get_multiplexed(channel, stub);
+        test_timeout_and_auto_retry(stub);
+        assert(server.handled_requests() > 0);
+
+        channel.shutdown();
+        server.stop();
+    }
+
+    // Case 2: Bounded max_worker_queue overload returns ERR_INTERNAL without hanging.
+    {
+        RpcServerOptions server_opts;
+        server_opts.listen_ip = "127.0.0.1";
+        server_opts.listen_port = 0;
+        server_opts.io_threads = 1;
+        server_opts.worker_threads = 1;
+        server_opts.max_worker_queue = 2;
+        server_opts.worker_pool_type = nanorpc::rpc::WorkerPoolType::kWorkStealingPool;
+        server_opts.enable_crc = true;
+
+        KvServiceImpl service;
+        RpcServer server(base_loop, server_opts);
+        server.register_service(&service);
+        server.start();
+
+        ConnPoolOptions pool_opts;
+        pool_opts.pool_size = 1;
+        pool_opts.io_threads = 1;
+        pool_opts.connect_timeout_ms = 1000;
+        pool_opts.heartbeat_interval_ms = 5000;
+        pool_opts.enable_crc = true;
+
+        NanoRpcChannel channel("127.0.0.1", server.port(), pool_opts);
+        KvService_Stub stub(&channel);
+
+        const auto connect_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (channel.pool()->active_connections() == 0 &&
+               std::chrono::steady_clock::now() < connect_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(channel.pool()->active_connections() == 1);
+
+        constexpr int kBurst = 16;
+        std::atomic<int> completed{0};
+        std::atomic<int> succeeded{0};
+        std::atomic<int> overloaded{0};
+
+        struct BurstCall final : public google::protobuf::Closure {
+            EchoRequest req;
+            EchoResponse resp;
+            NanoRpcController ctrl;
+            std::atomic<int>* completed{nullptr};
+            std::atomic<int>* succeeded{nullptr};
+            std::atomic<int>* overloaded{nullptr};
+
+            void Run() override {
+                if (!ctrl.Failed()) {
+                    succeeded->fetch_add(1, std::memory_order_relaxed);
+                } else if (ctrl.error_code() == nanorpc::rpc::ERR_INTERNAL) {
+                    overloaded->fetch_add(1, std::memory_order_relaxed);
+                }
+                completed->fetch_add(1, std::memory_order_release);
+                delete this;
+            }
+        };
+
+        for (int i = 0; i < kBurst; ++i) {
+            auto* call = new BurstCall();
+            call->req.set_payload("ws_burst_" + std::to_string(i));
+            call->req.set_simulated_delay_ms(60);
+            call->ctrl.set_timeout_ms(2000);
+            call->ctrl.set_max_retries(0);
+            call->completed = &completed;
+            call->succeeded = &succeeded;
+            call->overloaded = &overloaded;
+            stub.Echo(&call->ctrl, &call->req, &call->resp, call);
+        }
+
+        const auto wait_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (completed.load(std::memory_order_acquire) < kBurst &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        assert(completed.load() == kBurst);
+        assert(succeeded.load() >= 1);
+        assert(overloaded.load() >= 1);
+        assert(succeeded.load() + overloaded.load() == kBurst);
+
+        channel.shutdown();
+        server.stop();
+    }
+
+    base_loop->quit();
+    base_thread.join();
+
+    std::cout << "[PASS] RpcServer with WorkStealingPool (multiplexed + bounded overload)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -405,6 +540,8 @@ int main() {
         base_loop->quit();
         base_thread.join();
     }
+
+    test_work_stealing_rpc_server();
 
     std::cout << "All rpc_framework tests passed.\n";
     return 0;
