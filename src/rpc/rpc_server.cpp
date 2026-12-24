@@ -1,0 +1,294 @@
+#include "nanorpc/rpc/rpc_server.hpp"
+#include "nanorpc/log/async_logger.hpp"
+#include "nanorpc/rpc/rpc_controller.hpp"
+
+#include <algorithm>
+#include <utility>
+
+#include <google/protobuf/arena.h>
+
+namespace nanorpc::rpc {
+
+namespace {
+
+class NoopClosure final : public google::protobuf::Closure {
+public:
+    void Run() override {}
+};
+
+uint64_t splitmix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+uint64_t make_idempotency_key(uint64_t client_id, uint64_t req_id) noexcept {
+    return splitmix64(req_id ^ splitmix64(client_id + 0x9e3779b97f4a7c15ULL));
+}
+
+bool is_non_cacheable_error(ErrorCode code) noexcept {
+    return code == ERR_RATE_LIMITED || code == ERR_CRC_MISMATCH ||
+           code == ERR_BAD_REQUEST;
+}
+
+}  // namespace
+
+RpcServer::RpcServer(net::EventLoop* base_loop, RpcServerOptions opts)
+    : opts_(std::move(opts)),
+      tcp_server_(base_loop, opts_.listen_ip, opts_.listen_port, "NanoRpcServer") {
+    tcp_server_.set_thread_num(opts_.io_threads);
+    tcp_server_.set_message_callback(
+        [this](const net::TcpConnectionPtr& conn, net::Buffer* buf) { on_message(conn, buf); });
+
+    if (opts_.rate_limit_qps > 0.0) {
+        const double burst = opts_.rate_limit_burst > 0.0
+                                 ? opts_.rate_limit_burst
+                                 : std::max(1.0, opts_.rate_limit_qps);
+        rate_limiter_ = std::make_unique<TokenBucketLimiter>(opts_.rate_limit_qps, burst);
+    }
+    if (opts_.enable_idempotency_cache) {
+        idempotency_cache_ = std::make_unique<IdempotencyCache>(
+            opts_.idempotency_max_entries_per_shard, opts_.idempotency_ttl_ms);
+    }
+
+    if (opts_.worker_threads > 0) {
+        worker_pool_ = std::make_unique<concurrent::ThreadPool>(
+            opts_.worker_threads, opts_.max_worker_queue);
+    }
+}
+
+RpcServer::~RpcServer() {
+    stop();
+}
+
+void RpcServer::register_service(google::protobuf::Service* service) {
+    if (!service) {
+        return;
+    }
+    const google::protobuf::ServiceDescriptor* desc = service->GetDescriptor();
+    ServiceEntry entry;
+    entry.service = service;
+    for (int i = 0; i < desc->method_count(); ++i) {
+        const google::protobuf::MethodDescriptor* m = desc->method(i);
+        entry.methods[std::string(m->name())] = m;
+    }
+    services_[std::string(desc->name())] = std::move(entry);
+}
+
+void RpcServer::start() {
+    tcp_server_.start();
+}
+
+void RpcServer::stop() {
+    tcp_server_.stop();
+    if (worker_pool_) {
+        worker_pool_->shutdown();
+    }
+}
+
+void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) {
+    std::vector<concurrent::ThreadPool::Task> batch_tasks;
+    std::vector<uint64_t> batch_req_ids;
+
+    while (true) {
+        DecodedFrame frame;
+        const DecodeStatus st = FrameCodec::try_decode(buf, &frame);
+        if (st == DecodeStatus::kNeedMoreData) {
+            break;
+        }
+        if (st == DecodeStatus::kBadMagic ||
+            st == DecodeStatus::kUnsupportedVersion ||
+            st == DecodeStatus::kFrameTooLarge) {
+            LOG_ERROR("RpcServer closing malformed client [%s] status=%d",
+                      conn->peer_addr().c_str(), static_cast<int>(st));
+            conn->force_close();
+            break;
+        }
+        if (st == DecodeStatus::kCrcMismatch) {
+            send_error_response(conn, frame.request_id, ERR_CRC_MISMATCH, "CRC32 checksum mismatch");
+            continue;
+        }
+        if (st != DecodeStatus::kOk) {
+            send_error_response(conn, frame.request_id, ERR_BAD_REQUEST, "Malformed RpcMeta");
+            continue;
+        }
+
+        if (frame.meta.msg_type() == MSG_HEARTBEAT_PING) {
+            RpcMeta pong;
+            pong.set_msg_type(MSG_HEARTBEAT_PONG);
+            conn->send(FrameCodec::encode(frame.request_id, pong, "", opts_.enable_crc));
+            continue;
+        }
+
+        if (frame.meta.msg_type() != MSG_REQUEST) {
+            continue;
+        }
+
+        if (worker_pool_) {
+            const uint64_t rid = frame.request_id;
+            auto shared_frame = std::make_shared<DecodedFrame>(std::move(frame));
+            batch_req_ids.push_back(rid);
+            batch_tasks.emplace_back([this, conn, shared_frame] {
+                execute_rpc_request(conn, std::move(*shared_frame));
+            });
+        } else {
+            execute_rpc_request(conn, std::move(frame));
+        }
+    }
+
+    if (worker_pool_ && !batch_tasks.empty()) {
+        const std::size_t accepted = worker_pool_->try_post_batch(batch_tasks);
+        for (std::size_t i = accepted; i < batch_req_ids.size(); ++i) {
+            send_error_response(conn, batch_req_ids[i], ERR_INTERNAL, "Server overloaded");
+        }
+    }
+}
+
+void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFrame&& frame) {
+    handled_requests_.fetch_add(1, std::memory_order_relaxed);
+
+    // Rate limiting runs before any service execution or cache lookup so retry
+    // storms cannot bypass admission control.
+    if (rate_limiter_ && !rate_limiter_->try_acquire()) {
+        rate_limited_requests_.fetch_add(1, std::memory_order_relaxed);
+        send_error_response(conn, frame.request_id, ERR_RATE_LIMITED, "Rate limit exceeded");
+        return;
+    }
+
+    const bool cache_eligible =
+        idempotency_cache_ && frame.meta.idempotent() && frame.meta.client_id() != 0;
+    uint64_t cache_key = 0;
+    if (cache_eligible) {
+        cache_key = make_idempotency_key(frame.meta.client_id(), frame.request_id);
+        CachedRpcResult cached;
+        if (idempotency_cache_->try_get(cache_key, &cached)) {
+            if (cached.client_id == frame.meta.client_id() &&
+                cached.raw_req_id == frame.request_id &&
+                cached.service_name == frame.meta.service_name() &&
+                cached.method_name == frame.meta.method_name()) {
+                idempotency_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+                send_cached_response(conn, frame.request_id, cached, frame.meta.attempt());
+                return;
+            }
+            // Hash collision: fall through and execute normally as a miss.
+        }
+        idempotency_cache_misses_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    auto svc_it = services_.find(frame.meta.service_name());
+    if (svc_it == services_.end()) {
+        send_error_response(
+            conn, frame.request_id, ERR_SERVICE_NOT_FOUND,
+            "Service not found: " + frame.meta.service_name());
+        return;
+    }
+
+    const ServiceEntry& svc_entry = svc_it->second;
+    auto method_it = svc_entry.methods.find(frame.meta.method_name());
+    if (method_it == svc_entry.methods.end()) {
+        send_error_response(
+            conn, frame.request_id, ERR_METHOD_NOT_FOUND,
+            "Method not found: " + frame.meta.method_name());
+        return;
+    }
+
+    const google::protobuf::MethodDescriptor* method = method_it->second;
+    alignas(8) char arena_buf[4096];
+    google::protobuf::ArenaOptions arena_opts;
+    arena_opts.initial_block = arena_buf;
+    arena_opts.initial_block_size = sizeof(arena_buf);
+    google::protobuf::Arena arena(arena_opts);
+
+    google::protobuf::Message* req_msg =
+        svc_entry.service->GetRequestPrototype(method).New(&arena);
+    google::protobuf::Message* resp_msg =
+        svc_entry.service->GetResponsePrototype(method).New(&arena);
+
+    if (!req_msg->ParseFromString(frame.body)) {
+        send_error_response(
+            conn, frame.request_id, ERR_BAD_REQUEST, "Failed to parse request Protobuf body");
+        return;
+    }
+
+    NanoRpcController ctrl;
+    ctrl.set_request_id(frame.request_id);
+    ctrl.set_attempts_used(frame.meta.attempt());
+    ctrl.set_idempotent(frame.meta.idempotent());
+
+    NoopClosure done;
+    svc_entry.service->CallMethod(method, &ctrl, req_msg, resp_msg, &done);
+
+    const bool handler_failed = ctrl.Failed();
+    ErrorCode result_code = ERR_OK;
+    std::string result_text;
+    if (handler_failed) {
+        result_code = (ctrl.error_code() == ERR_OK) ? ERR_INTERNAL : ctrl.error_code();
+        result_text = ctrl.ErrorText();
+    }
+
+    std::string resp_body;
+    if (!handler_failed && !resp_msg->SerializeToString(&resp_body)) {
+        send_error_response(conn, frame.request_id, ERR_INTERNAL, "Failed to serialize response");
+        return;
+    }
+
+    // Store completed result BEFORE honoring drop_response_for_test so a dropped
+    // wire response on attempt 1 is still served from cache on attempt 2.
+    if (cache_eligible && !is_non_cacheable_error(result_code)) {
+        CachedRpcResult result;
+        result.error_code = static_cast<int32_t>(result_code);
+        result.error_text = result_text;
+        result.payload = handler_failed ? std::string() : resp_body;
+        result.client_id = frame.meta.client_id();
+        result.raw_req_id = frame.request_id;
+        result.service_name = frame.meta.service_name();
+        result.method_name = frame.meta.method_name();
+        idempotency_cache_->put(cache_key, std::move(result));
+    }
+
+    if (ctrl.drop_response_for_test()) {
+        return;
+    }
+
+    if (handler_failed) {
+        send_error_response(conn, frame.request_id, result_code, result_text);
+        return;
+    }
+
+    RpcMeta resp_meta;
+    resp_meta.set_msg_type(MSG_RESPONSE);
+    resp_meta.set_error_code(ERR_OK);
+    resp_meta.set_attempt(frame.meta.attempt());
+
+    conn->send(FrameCodec::encode(frame.request_id, resp_meta, resp_body, opts_.enable_crc));
+}
+
+void RpcServer::send_error_response(const net::TcpConnectionPtr& conn,
+                                    uint64_t req_id,
+                                    ErrorCode code,
+                                    const std::string& msg) {
+    RpcMeta resp_meta;
+    resp_meta.set_msg_type(MSG_RESPONSE);
+    resp_meta.set_error_code(code);
+    resp_meta.set_error_text(msg);
+    conn->send(FrameCodec::encode(req_id, resp_meta, "", opts_.enable_crc));
+}
+
+void RpcServer::send_cached_response(const net::TcpConnectionPtr& conn,
+                                     uint64_t req_id,
+                                     const CachedRpcResult& cached,
+                                     uint32_t attempt) {
+    RpcMeta resp_meta;
+    resp_meta.set_msg_type(MSG_RESPONSE);
+    resp_meta.set_error_code(static_cast<ErrorCode>(cached.error_code));
+    resp_meta.set_error_text(cached.error_text);
+    resp_meta.set_attempt(attempt);
+    if (cached.error_code == static_cast<int32_t>(ERR_OK)) {
+        conn->send(FrameCodec::encode(req_id, resp_meta, cached.payload, opts_.enable_crc));
+    } else {
+        conn->send(FrameCodec::encode(req_id, resp_meta, "", opts_.enable_crc));
+    }
+}
+
+}  // namespace nanorpc::rpc

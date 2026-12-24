@@ -1,0 +1,188 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-release:
+    name: Linux Release + Package Check (GCC)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            protobuf-compiler \
+            libprotobuf-dev \
+            binutils
+
+      - name: Configure and build (Release)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+
+      - name: Run unit and integration tests (8/8)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify nanorpc core library excludes example KvService
+        run: |
+          if nm build/libnanorpc.a | grep -q "KvService"; then
+            echo "ERROR: libnanorpc.a should not contain KvService symbols" >&2
+            exit 1
+          fi
+
+      - name: Run Stage 1 labs
+        run: |
+          ./build/lab01_vtable
+          ./build/lab02_memory
+          ./build/lab03_ptr_ref
+          ./build/lab04_linking
+          ./build/lab05_virtual_inheritance
+
+      - name: KV server/client smoke test
+        run: |
+          ./build/kv_server 19091 >/tmp/kv_server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill -TERM "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do
+            if (exec 3<>/dev/tcp/127.0.0.1/19091) 2>/dev/null; then
+              break
+            fi
+            sleep 0.05
+          done
+          ./build/kv_client 127.0.0.1 19091
+
+      - name: Verify install + find_package(nanorpc) consumer
+        run: |
+          cmake --install build --prefix /tmp/nanorpc-install
+          mkdir -p /tmp/consumer_find_pkg
+          cat <<'EOF' > /tmp/consumer_find_pkg/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.16)
+          project(consumer_find_pkg LANGUAGES CXX)
+          find_package(nanorpc CONFIG REQUIRED)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE nanorpc::nanorpc)
+          EOF
+          cat <<'EOF' > /tmp/consumer_find_pkg/main.cpp
+          #include "nanorpc/net/event_loop.hpp"
+          #include "nanorpc/rpc/rpc_server.hpp"
+          int main() {
+              nanorpc::net::EventLoop loop;
+              nanorpc::rpc::RpcServerOptions opts;
+              opts.listen_ip = "127.0.0.1";
+              opts.listen_port = 0;
+              nanorpc::rpc::RpcServer server(&loop, opts);
+              return server.handled_requests() == 0 ? 0 : 1;
+          }
+          EOF
+          cmake -S /tmp/consumer_find_pkg -B /tmp/consumer_find_pkg/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/tmp/nanorpc-install
+          cmake --build /tmp/consumer_find_pkg/build -j"$(nproc)"
+          /tmp/consumer_find_pkg/build/app
+
+      - name: Verify add_subdirectory consumer
+        run: |
+          mkdir -p /tmp/consumer_subdir
+          cat <<EOF > /tmp/consumer_subdir/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.16)
+          project(consumer_subdir LANGUAGES CXX)
+          add_subdirectory("${GITHUB_WORKSPACE}" nanorpc_sub)
+          add_executable(app main.cpp)
+          target_link_libraries(app PRIVATE nanorpc::nanorpc)
+          EOF
+          cat <<'EOF' > /tmp/consumer_subdir/main.cpp
+          #include "nanorpc/rpc/rate_limiter.hpp"
+          #include "nanorpc/rpc/idempotency_cache.hpp"
+          int main() {
+              nanorpc::rpc::TokenBucketLimiter lim(100.0, 10.0);
+              nanorpc::rpc::IdempotencyCache cache(16, 1000);
+              return (lim.try_acquire() && cache.size() == 0) ? 0 : 1;
+          }
+          EOF
+          cmake -S /tmp/consumer_subdir -B /tmp/consumer_subdir/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/consumer_subdir/build -j"$(nproc)"
+          /tmp/consumer_subdir/build/app
+
+      - name: Verify sanitizer + dashboard mutual exclusion
+        run: |
+          if cmake -S . -B /tmp/build_invalid -DNANORPC_ENABLE_ASAN=ON -DNANORPC_BUILD_DASHBOARD=ON 2>/tmp/invalid_cfg.log; then
+            echo "ERROR: expected configure failure when ASAN and DASHBOARD are both ON" >&2
+            exit 1
+          fi
+          grep -q "Dashboard cannot be built with sanitizers" /tmp/invalid_cfg.log
+
+  linux-sanitizers:
+    name: Linux ${{ matrix.label }} (Clang)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ASan+UBSan
+            flag: -DNANORPC_ENABLE_ASAN=ON
+          - label: TSan
+            flag: -DNANORPC_ENABLE_TSAN=ON
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            cmake \
+            pkg-config \
+            protobuf-compiler \
+            libprotobuf-dev
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            ${{ matrix.flag }}
+          cmake --build build -j"$(nproc)"
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure
+
+  macos:
+    name: macOS ${{ matrix.label }} (AppleClang)
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Release
+            flags: -DCMAKE_BUILD_TYPE=Release
+          - label: ASan+UBSan
+            flags: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNANORPC_ENABLE_ASAN=ON
+          - label: TSan
+            flags: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNANORPC_ENABLE_TSAN=ON
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: brew install protobuf cmake
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build ${{ matrix.flags }}
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: Run tests
+        run: ctest --test-dir build --output-on-failure

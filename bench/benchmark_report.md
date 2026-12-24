@@ -1,0 +1,148 @@
+# NanoRPC-Lab 压测数据与 CPU 瓶颈定位调优报告
+
+## 1. 测试环境与基准配置
+
+- **硬件与系统**：Apple Silicon ARM64 (`Darwin arm64`), `AppleClang 21.0.0`, `-O3 -DNDEBUG` (`CMAKE_BUILD_TYPE=Release`)
+- **协议栈配置**：24 字节二进制帧头 + IEEE CRC32 校验开启（`--crc=1`）+ Google Protobuf (`libprotoc 37.0`) `KvService::Echo`
+- **默认拓扑**：服务端 `1 Main Reactor + 2 Sub-Reactors + 4 Worker Threads`（133 行手写 `ThreadPool`），客户端 `ConnPool(8 长连接, 2 I/O Loops) + 4 压测线程`
+
+---
+
+## 2. 第一轮实测与 `/usr/bin/sample` 瓶颈剖析（优化前）
+
+执行稳态 1ms 间隔调用栈采样：
+
+```bash
+./build/rpc_bench --io-threads=2 --worker-threads=4 --client-threads=4 --client-io=2 \
+  --conns=8 --pipeline=32 --requests=400000 --payload=64 --crc=1 --log=off \
+  --profile-out=/tmp/sample_profile_v1.txt
+```
+
+### 采样栈顶热点（Collapsed Top-of-Stack, v1）
+
+| 排名 | 内核 / 函数符号 | 采样命中数 | 根因定位 |
+| :--- | :--- | ---: | :--- |
+| **1** | `write` (`EventLoop::wakeup`) | **612** | **跨线程唤醒风暴**：每次 `queue_in_loop`（挂载超时定时器、投递 `TcpConnection::send`、取消定时器）无条件向唤醒管道执行 `write()` 系统调用，单次 RPC 产生 3～4 次冗余管道写入 |
+| **2** | `__sendto` (`TcpConnection::send_in_loop`) | **502** | 每个响应帧独立执行一次内核 socket 发送系统调用 |
+| **3** | `kevent` (`KQueuePoller::poll`) | **335** | I/O 多路复用事件等待与分发 |
+| **4** | `__psynch_mutexwait` (`BlockingQueue` / `EventLoop::mtx_`) | **228** | Sub-Reactor 单次 `readv` 解出多个流水线请求帧后，逐帧加锁 `try_push` + `notify_one` 导致线程池队列锁竞争 |
+| **5** | `readv` (`Buffer::read_fd`) | **98** | 64KB 栈上 `extrabuf` 聚散读系统调用 |
+| **6** | `_xzm_free_tc` / `_xzm_malloc_tc` | **52** | `std::function` 跨线程闭包与 Protobuf 动态消息分配释放 |
+
+---
+
+## 3. 针对性架构优化（3 项零风险改动）
+
+1. **EventLoop 唤醒合并（Wakeup Coalescing）**：在 `EventLoop::mtx_` 保护下引入 `wakeup_pending_` 标志，仅当本轮 `pending_functors_` 首次入队时执行一次 `wakeup()`，并在 `do_pending_functors()` 批量 `swap` 时原子复位，消除高并发流水线下的冗余唤醒系统调用。
+2. **连接亲和的「定时器 + 发送」单闭包融合（Loop-Affined Timer & Send Fusion）**：`NanoRpcChannel::dispatch_attempt` 将超时定时器直接绑定至目标 `TcpConnection` 所属的 `EventLoop`，把「注册最小堆超时定时器 + 非阻塞发送请求帧」合并为 **1 次** `run_in_loop`；回包到达同一 I/O 线程时，`cancel_timer` 直接在当前线程 `O(1)` 擦除，实现**零跨线程投递、零锁取消**。
+3. **服务端批量入队派发（`BlockingQueue::try_push_batch`）**：`RpcServer::on_message` 在单次 `readv` 循环拆包后，将解出的整批请求一次性加锁推入 `ThreadPool`，降低锁竞争频次。
+
+---
+
+## 4. 优化前后核心指标对比（隔离单进程实测）
+
+| 测试场景 | 优化前 QPS | **优化后 QPS** | QPS 提升 | 优化前 P50 / P99 (µs) | **优化后 P50 / P99 (µs)** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **异步多路复用 (`pipeline=32, worker=4, 64B`)** | 176,054 | **294,294** | **+67.2%** | 650 / 1,718 | **384 / 1,030** |
+| **异步多路复用 (`pipeline=32, IO-inline, 64B`)** | 196,150 | **279,109** | **+42.3%** | 592 / 1,399 | **433 / 952** |
+| **同步阻塞调用 (`pipeline=1, worker=4, 64B`)** | 68,440 | **75,438** | **+10.2%** | 56 / 95 | **50 / 87** |
+
+### 优化后采样热点验证（Collapsed Top-of-Stack, v2）
+
+- **`write`（管道唤醒系统调用）**：从 **612** 降至 **42**（**下降 93.1%**），彻底退出头号热点。
+- **`read`（管道排空系统调用）**：从 **72** 降至 **33**（**下降 54.2%**）。
+- **`__psynch_mutexwait`（互斥锁等待）**：从 **228** 降至 **183**（**下降 19.7%**）。
+- **尾延迟（P99.9）**：在 `worker=4, pipeline=32` 场景下从 **4,865 µs** 降至 **1,514 µs**（**下降 68.9%**）。
+
+---
+
+## 5. 多维度场景压测矩阵（优化后 Release 实测）
+
+| 维度 | 具体配置参数 | 实测 QPS (req/s) | 吞吐带宽 (MB/s) | Avg (µs) | P50 (µs) | P99 (µs) | 关键结论 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **同步基线** | `conns=4, pipeline=1, 64B, log=off` | **75,437.67** | 14.89 | 51.90 | 50 | 87 | 单次 RTT 仅 50 µs，`TCP_NODELAY` 消除 Nagle 延迟 |
+| **标准主从+线程池** | `conns=8, pipeline=32, worker=4, 64B, log=off` | **294,294.43** | 58.10 | 416.43 | 384 | 1,030 | RequestId 单连接多路复用充分吃满多核并发 |
+| **双缓冲异步日志开启** | `conns=8, pipeline=32, worker=4, 64B, log=async` | **291,598.51** | 57.56 | 422.24 | 392 | 945 | 每请求落盘 1 条日志（30万条），**性能保留 99.1%（损耗 <1%）** |
+| **同步刷盘日志对照** | `conns=8, pipeline=32, worker=4, 64B, log=sync_sim` | **123,024.22** | 24.29 | 1026.72 | 1,030 | 1,310 | 同步锁 + `fflush` 导致 QPS **暴跌 58.2%**，验证双缓冲必要性 |
+| **4KB 大包吞吐** | `conns=8, pipeline=32, worker=4, 4096B, log=off` | **103,811.97** | **819.05** | 1210.17 | 1,118 | 3,710 | `Buffer::read_fd` 64KB 栈 `readv` 支撑 **6.55 Gbps** 有效载荷吞吐 |
+
+---
+
+## 6. Round-2 针对性优化（v2 → v3）与 Linux 原生 `epoll` 容器验证
+
+### 6.1 基础设施与缺陷修复
+
+- **容器镜像**：新增 `.dockerignore`（排除 `build`、`build_*`、`.DS_Store`、`*.log`、`.git`），`Dockerfile` 基于 `ubuntu:24.04`、移除 `linux-tools-generic`、以 `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release` 构建，默认 `CMD ["ctest", "--test-dir", "build", "--output-on-failure"]`。
+- **`src/net/event_loop.cpp`**：`#if !defined(__linux__)` 保护 `set_nonblock_cloexec`；Linux `handle_wakeup()` 改为单次 8 字节 `eventfd` `read()`；新增 `wakeup_mtx_` 串行化 `~EventLoop()` 的 fd 关闭与跨线程 `quit()` / `wakeup()` 的 `write()`，修复 `test_reactor_net` 上实测的 2 处 Linux TSan 数据竞争。
+- **`src/rpc/frame_codec.cpp`**：在 CRC32 校验之前填充 `out->request_id`，使 `kCrcMismatch` 响应携带真实 `request_id`（`tests/test_rpc_framework.cpp` 新增回归断言 `assert(out.request_id == 77)`）。
+- **`bench/rpc_bench.cpp:593`**：修复 GCC 13.3.0 对 `std::system()` 返回值的 `-Wunused-result` 告警。
+- **`bench/run_bench_matrix.sh`**：新增可复现 5 场景压测矩阵脚本，并附带 `kv_server` / `kv_client` 冒烟测试。
+- **`include/nanorpc/concurrent/thread_pool.hpp`**：`140` 行（严格 ≤200 行）。
+
+### 6.2 第二轮架构优化（v2 → v3）
+
+1. **EventLoop 输出聚合延迟批量刷新（Deferred Batch Flush）**：在 `EventLoop` 事件分发、定时器处理与 `do_pending_functors()` 批处理窗口内以 `in_batch_` 聚合连接发送至 `output_buffer_`，批末统一 `flush_pending_conns()`；单连接达到 `64KB` 阈值立即刷盘，`shutdown_in_loop()` 先刷空缓冲再发 `SHUT_WR`。
+2. **栈缓冲 `google::protobuf::Arena`**：`RpcServer::execute_rpc_request` 使用 `4KB` 栈上 `initial_block` 的 `Arena` 分配请求/响应 Protobuf 消息，消除每请求堆分配（兼容 Linux Protobuf `3.21.12` 与 macOS Protobuf `37.0`）。
+3. **自适应批量弹出（`BlockingQueue::pop_batch`）**：`ThreadPool::worker_loop()` 复用批缓冲区，按 `min(max_batch=8, max(1, avail/2))` 自适应批量弹出并一次原子累计 `completed_`，兼顾突发吞吐与小队列负载均衡。
+
+### 6.3 验证状态矩阵（v3，含 `wakeup_mtx_` 修复）
+
+| 平台 / 工具链 | 构建 | 编译告警 | `ctest` | 测试耗时 |
+| :--- | :--- | ---: | ---: | ---: |
+| macOS `arm64` (`AppleClang`, `kqueue` + pipe, `libprotoc 37.0`) | `build` (Release) | **0** | **4/4** | 2.83s |
+| macOS `arm64` | `build_asan` (ASan+UBSan) | **0** | **4/4** | 2.98s |
+| macOS `arm64` | `build_tsan` (TSan) | **0** | **4/4** | 3.71s |
+| Linux `aarch64` (Ubuntu 24.04 OrbStack kernel `7.2.12`, `EPollPoller` + `eventfd`, `libprotoc 3.21.12`) | `build` (Release, `GCC 13.3.0`) | **0** | **4/4** | 1.26s |
+| Linux `aarch64` | `/tmp/build_asan` (ASan+UBSan, `Clang 18.1.3`) | **0** | **4/4** | 1.46s |
+| Linux `aarch64` | `/tmp/build_tsan` (TSan, `Clang 18.1.3`) | **0** | **4/4** | 1.76s |
+
+- 容器内 ASan+UBSan 与 TSan 运行需追加 `--cap-add=SYS_PTRACE --security-opt seccomp=unconfined`。
+- 修复前 Linux TSan 在 `test_reactor_net` 捕获 2 处数据竞争（`~EventLoop()` 的 `close()` 与跨线程 `quit()` / `wakeup()` 的 `write()` 竞争同一 `eventfd`）；修复后 Linux TSan `test_reactor_net` **连续 5/5 次**通过且零告警。
+- 容器内 4 个 Stage 1 实验（`lab01_vtable`、`lab02_memory`、`lab03_ptr_ref`、`lab04_linking`）全部通过，`labs/inspect_internals.sh` 干净产出 614 行；`kv_server` / `kv_client` 端到端冒烟测试（`PUT` / `GET` / `ECHO` / `ECHO_RETRY`）通过。
+
+### 6.4 macOS `kqueue` v2 → v3 对比（`requests=300000`, `payload=64B`, `crc=1`）
+
+> 说明：下表 macOS v3 数据采于 Round-2 优化刚完成时（尚未合入 `wakeup_mtx_` 关闭-写入串行化修复，批处理逻辑一致）；修复后的 macOS Release / ASan / TSan `ctest` 套件已重新验证通过。
+
+| 场景 | 版本 | QPS | 提升 | 吞吐 (MB/s) | Avg (µs) | P50 (µs) | P99 (µs) | P99.9 (µs) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `worker=4, io=2, conns=8, pipeline=32, log=off` | v2 | 294,294.43 | — | 58.10 | — | 384 | 1,030 | 1,514 |
+| 同上 | v3 | **499,109.09** | **+69.6%** | 98.53 | 236.43 | 208 | 778 | 1,539 |
+| `worker=0 (inline), io=4, conns=8, pipeline=32, log=off` | v2 | 279,108.82 | — | 55.10 | — | 433 | 952 | 1,014 |
+| 同上 | v3 | **444,967.69** | **+59.4%** | 87.84 | 270.98 | 204 | 708 | 790 |
+| `worker=4, io=2, conns=8, pipeline=32, log=async` | v2 | 291,598.51 | — | 57.56 | — | 392 | 945 | 1,190 |
+| 同上 | v3 | **485,913.76** | **+66.6%** | 95.92 | 241.07 | 217 | 663 | 944 |
+
+### 6.5 macOS `kqueue` v3 压测矩阵（`bash bench/run_bench_matrix.sh ./build`）
+
+| 场景 | 请求数 | QPS | 吞吐 (MB/s) | Avg (µs) | P50 (µs) | P99 (µs) | P99.9 (µs) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async worker=4 64B log=off` | 200k | 454,988.29 | 89.82 | 259.29 | 219 | 1,472 | 3,298 |
+| `async worker=0 inline 64B log=off` | 200k | 484,845.25 | 95.71 | 245.85 | 196 | 678 | 747 |
+| `sync pipeline=1 worker=4 64B log=off` | 50k | 73,177.74 | 14.45 | 53.57 | 52 | 90 | 107 |
+| `async worker=4 64B log=async` | 200k | 514,649.00 | 101.60 | 230.41 | 216 | 536 | 758 |
+| `async worker=4 4096B log=off` | 100k | 129,079.91 | **1,018.41** | 962.02 | 853 | 2,852 | 3,784 |
+
+4096B 场景有效载荷吞吐约 **8.15 Gbps**。
+
+### 6.6 Linux `epoll` v2 → v3 矩阵（`bash bench/run_bench_matrix.sh ./build`, Ubuntu 24.04 OrbStack `linux/aarch64`）
+
+| 场景 | 版本 | QPS | 提升 | 吞吐 (MB/s) | Avg (µs) | P50 (µs) | P99 (µs) | P99.9 (µs) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async worker=4 64B log=off` (`200k`) | v2 | 407,470.63 | — | 80.44 | 297.01 | 281 | 651 | 812 |
+| 同上 | v3 (matrix) | **471,681.22** | **+15.8%** | 93.11 | 248.96 | 233 | 571 | 877 |
+| 同上 | v3 (`wakeup_mtx_` 修复后 sanity) | **512,943.11** | **+25.9%** | 101.26 | 230.72 | 217 | 510 | 692 |
+| `async worker=0 inline 64B log=off` (`200k`) | v2 | 494,892.60 | — | 97.70 | 233.35 | 201 | 734 | 1,071 |
+| 同上 | v3 (matrix) | **705,578.05** | **+42.6%** | 139.29 | 163.08 | 152 | 390 | 541 |
+| 同上 | v3 (`wakeup_mtx_` 修复后 sanity) | **711,386.98** | **+43.7%** | 140.44 | 158.05 | 146 | 395 | 557 |
+| `sync pipeline=1 worker=4 64B log=off` (`50k`) | v2 | 81,270.58 | — | 16.04 | 48.42 | 47 | 85 | 112 |
+| 同上 | v3 (matrix) | **81,613.65** | — | 16.11 | 48.22 | 49 | 84 | 104 |
+| `async worker=4 64B log=async` (`200k`) | v2 | 413,542.84 | — | 81.64 | 291.25 | 276 | 634 | 789 |
+| 同上 | v3 (matrix) | **521,662.07** | **+26.1%** | 102.98 | 224.24 | 211 | 498 | 620 |
+| `async worker=4 4096B log=off` (`100k`) | v2 | 89,104.09 | — | 703.01 | 1,372.06 | 1,290 | 3,096 | 4,217 |
+| 同上 | v3 (matrix) | **89,382.69** | — | 705.21 | 1,372.51 | 1,291 | 3,038 | 3,926 |
+
+### 6.7 后续演进方向
+
+1. **`perf` 硬件性能剖析**：在 Linux 容器内以 `perf stat` / `perf record` 采集 IPC、cache-miss 与上下文切换指标，量化 Reactor 与线程池的微架构开销。
+2. **Per-Worker 分片队列 + Work-Stealing**：将 `ThreadPool` 全局队列升级为分片队列与任务窃取，缓解多核扩展时的队列锁竞争。

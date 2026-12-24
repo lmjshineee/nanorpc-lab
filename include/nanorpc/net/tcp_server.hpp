@@ -1,0 +1,72 @@
+#pragma once
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "nanorpc/net/tcp_connection.hpp"
+
+namespace nanorpc::net {
+
+class Channel;
+class EventLoop;
+
+// Main-Sub Reactor TCP Server:
+// - base_loop accepts incoming sockets
+// - N sub-reactor I/O threads handle non-blocking read/write events round-robin
+class TcpServer {
+public:
+    TcpServer(EventLoop* base_loop,
+              const std::string& listen_ip,
+              uint16_t listen_port,
+              std::string name = "NanoTcpServer");
+    ~TcpServer();
+
+    TcpServer(const TcpServer&) = delete;
+    TcpServer& operator=(const TcpServer&) = delete;
+
+    void set_thread_num(std::size_t num_threads) noexcept { num_threads_ = num_threads; }
+    void set_connection_callback(ConnectionCallback cb) { connection_cb_ = std::move(cb); }
+    void set_message_callback(MessageCallback cb) { message_cb_ = std::move(cb); }
+    void set_write_complete_callback(WriteCompleteCallback cb) { write_complete_cb_ = std::move(cb); }
+
+    void start();
+    void stop();
+
+    uint16_t port() const noexcept { return bound_port_; }
+    const std::string& name() const noexcept { return name_; }
+
+private:
+    void handle_accept();
+    void remove_connection(const TcpConnectionPtr& conn);
+    void remove_connection_in_loop(const TcpConnectionPtr& conn);
+    EventLoop* get_next_loop();
+
+    EventLoop* base_loop_;
+    const std::string name_;
+    int listen_fd_{-1};
+    uint16_t bound_port_{0};
+    std::unique_ptr<Channel> accept_channel_;
+
+    std::size_t num_threads_{0};
+    std::size_t next_loop_idx_{0};
+    std::vector<std::unique_ptr<EventLoop>> sub_loops_storage_;
+    std::vector<EventLoop*> sub_loops_;
+    std::vector<std::thread> io_threads_;
+
+    std::atomic<bool> started_{false};
+    std::atomic<bool> stopped_{false};
+    uint64_t next_conn_id_{1};
+    std::unordered_map<std::string, TcpConnectionPtr> connections_;
+
+    ConnectionCallback connection_cb_;
+    MessageCallback message_cb_;
+    WriteCompleteCallback write_complete_cb_;
+};
+
+}  // namespace nanorpc::net

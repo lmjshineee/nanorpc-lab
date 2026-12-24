@@ -1,0 +1,32 @@
+syntax = "proto3";
+package nanorpc.rpc;
+
+enum MsgType {
+  MSG_REQUEST = 0;
+  MSG_RESPONSE = 1;
+  MSG_HEARTBEAT_PING = 2;
+  MSG_HEARTBEAT_PONG = 3;
+}
+
+enum ErrorCode {
+  ERR_OK = 0;
+  ERR_SERVICE_NOT_FOUND = 1;
+  ERR_METHOD_NOT_FOUND = 2;
+  ERR_BAD_REQUEST = 3;
+  ERR_INTERNAL = 4;
+  ERR_TIMEOUT = 5;
+  ERR_NETWORK = 6;
+  ERR_CRC_MISMATCH = 7;
+  ERR_RATE_LIMITED = 8;
+}
+
+message RpcMeta {
+  MsgType msg_type = 1;
+  string service_name = 2;
+  string method_name = 3;
+  ErrorCode error_code = 4;
+  string error_text = 5;
+  uint32 attempt = 6;
+  bool idempotent = 7;
+  uint64 client_id = 8;
+}
