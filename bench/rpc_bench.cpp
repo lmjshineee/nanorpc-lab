@@ -48,12 +48,15 @@ struct BenchConfig {
     uint16_t port{9090};
     std::size_t io_threads{2};
     std::size_t worker_threads{4};
+    nanorpc::rpc::WorkerPoolType pool_type{nanorpc::rpc::WorkerPoolType::kThreadPool};
     std::size_t client_threads{4};
     std::size_t conns{4};
     std::size_t client_io{2};
     std::size_t pipeline{32};
     std::size_t requests{100000};
     std::size_t payload{64};
+    std::size_t skew_pct{0};
+    std::size_t skew_iters{0};
     bool crc{true};
     BenchLogMode log{BenchLogMode::kOff};
     std::string profile_out;
@@ -62,17 +65,20 @@ struct BenchConfig {
 void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " [options]\n"
-        << "  --mode=inproc|remote      (default: inproc)\n"
+        << "  --mode=inproc|remote            (default: inproc)\n"
         << "  --host=127.0.0.1\n"
         << "  --port=9090\n"
         << "  --io-threads=2\n"
-        << "  --worker-threads=4        (0 = inline on I/O thread)\n"
+        << "  --worker-threads=4              (0 = inline on I/O thread)\n"
+        << "  --pool=thread_pool|work_stealing (default: thread_pool)\n"
         << "  --client-threads=4\n"
         << "  --conns=4\n"
         << "  --client-io=2\n"
-        << "  --pipeline=32             (1 = synchronous)\n"
+        << "  --pipeline=32                   (1 = synchronous)\n"
         << "  --requests=100000\n"
         << "  --payload=64\n"
+        << "  --skew-pct=0                    (0..100, % of requests with CPU work)\n"
+        << "  --skew-iters=0                  (hash iterations for skewed requests)\n"
         << "  --crc=1|0\n"
         << "  --log=off|sync_sim|async\n";
 }
@@ -148,6 +154,15 @@ ParseResult parse_config(int argc, char** argv, BenchConfig& cfg) {
                 std::cerr << "Invalid --worker-threads: " << val << "\n";
                 return ParseResult::kError;
             }
+        } else if (key == "pool") {
+            if (val == "thread_pool") {
+                cfg.pool_type = nanorpc::rpc::WorkerPoolType::kThreadPool;
+            } else if (val == "work_stealing") {
+                cfg.pool_type = nanorpc::rpc::WorkerPoolType::kWorkStealingPool;
+            } else {
+                std::cerr << "Invalid --pool: " << val << "\n";
+                return ParseResult::kError;
+            }
         } else if (key == "client-threads") {
             if (!parse_size(val, cfg.client_threads)) {
                 std::cerr << "Invalid --client-threads: " << val << "\n";
@@ -176,6 +191,16 @@ ParseResult parse_config(int argc, char** argv, BenchConfig& cfg) {
         } else if (key == "payload") {
             if (!parse_size(val, cfg.payload)) {
                 std::cerr << "Invalid --payload: " << val << "\n";
+                return ParseResult::kError;
+            }
+        } else if (key == "skew-pct") {
+            if (!parse_size(val, cfg.skew_pct) || cfg.skew_pct > 100) {
+                std::cerr << "Invalid --skew-pct: " << val << "\n";
+                return ParseResult::kError;
+            }
+        } else if (key == "skew-iters") {
+            if (!parse_size(val, cfg.skew_iters)) {
+                std::cerr << "Invalid --skew-iters: " << val << "\n";
                 return ParseResult::kError;
             }
         } else if (key == "crc") {
@@ -230,9 +255,17 @@ const char* log_mode_name(BenchLogMode mode) {
     return "off";
 }
 
+const char* pool_type_name(nanorpc::rpc::WorkerPoolType type) {
+    return type == nanorpc::rpc::WorkerPoolType::kWorkStealingPool ? "work_stealing"
+                                                                   : "thread_pool";
+}
+
 class BenchServiceImpl final : public nanorpc::example::KvService {
 public:
-    explicit BenchServiceImpl(BenchLogMode mode) : mode_(mode) {
+    explicit BenchServiceImpl(BenchLogMode mode,
+                              std::size_t skew_pct = 0,
+                              std::size_t skew_iters = 0)
+        : mode_(mode), skew_pct_(skew_pct), skew_iters_(skew_iters) {
         if (mode_ == BenchLogMode::kSyncSim) {
             fp_ = std::fopen(kSyncLogPath, "wb");
         }
@@ -250,6 +283,21 @@ public:
               nanorpc::example::EchoResponse* response,
               google::protobuf::Closure* done) override {
         const std::size_t payload_bytes = request->payload().size();
+
+        if (skew_pct_ > 0 && skew_iters_ > 0) {
+            const uint64_t idx = work_seq_.fetch_add(1, std::memory_order_relaxed);
+            if ((idx % 100) < skew_pct_) {
+                uint64_t x = idx + 0x9e3779b97f4a7c15ULL;
+                for (std::size_t i = 0; i < skew_iters_; ++i) {
+                    x ^= x >> 30;
+                    x *= 0xbf58476d1ce4e5b9ULL;
+                    x ^= x >> 27;
+                    x *= 0x94d049bb133111ebULL;
+                    x ^= x >> 31;
+                }
+                work_sink_.fetch_add(x, std::memory_order_relaxed);
+            }
+        }
 
         if (mode_ == BenchLogMode::kSyncSim) {
             const uint64_t seq = seq_.fetch_add(1, std::memory_order_relaxed);
@@ -282,9 +330,13 @@ public:
 
 private:
     BenchLogMode mode_;
+    std::size_t skew_pct_{0};
+    std::size_t skew_iters_{0};
     std::FILE* fp_{nullptr};
     std::mutex log_mtx_;
     std::atomic<uint64_t> seq_{0};
+    std::atomic<uint64_t> work_seq_{0};
+    std::atomic<uint64_t> work_sink_{0};
 };
 
 struct ThreadContext {
@@ -495,13 +547,14 @@ int main(int argc, char** argv) {
         });
         base_loop = loop_fut.get();
 
-        service = std::make_unique<BenchServiceImpl>(cfg.log);
+        service = std::make_unique<BenchServiceImpl>(cfg.log, cfg.skew_pct, cfg.skew_iters);
 
         nanorpc::rpc::RpcServerOptions server_opts;
         server_opts.listen_ip = "127.0.0.1";
         server_opts.listen_port = 0;
         server_opts.io_threads = cfg.io_threads;
         server_opts.worker_threads = cfg.worker_threads;
+        server_opts.worker_pool_type = cfg.pool_type;
         server_opts.enable_crc = cfg.crc;
 
         server = std::make_unique<nanorpc::rpc::RpcServer>(base_loop, server_opts);
@@ -517,12 +570,15 @@ int main(int argc, char** argv) {
               << " port=" << port
               << " io_threads=" << cfg.io_threads
               << " worker_threads=" << cfg.worker_threads
+              << " pool=" << pool_type_name(cfg.pool_type)
               << " client_threads=" << cfg.client_threads
               << " conns=" << cfg.conns
               << " client_io=" << cfg.client_io
               << " pipeline=" << cfg.pipeline
               << " requests=" << cfg.requests
               << " payload=" << cfg.payload
+              << " skew_pct=" << cfg.skew_pct
+              << " skew_iters=" << cfg.skew_iters
               << " crc=" << (cfg.crc ? 1 : 0)
               << " log=" << log_mode_name(cfg.log) << "\n";
 
@@ -612,6 +668,7 @@ int main(int argc, char** argv) {
     }
 
     const uint64_t retries = channel.total_retries();
+    const uint64_t worker_steals = server ? server->worker_steal_count() : 0;
 
     std::vector<uint64_t> latencies;
     latencies.reserve(cfg.requests);
@@ -663,6 +720,11 @@ int main(int argc, char** argv) {
 
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "Total Requests: " << cfg.requests << "\n";
+    if (cfg.mode == BenchMode::kInproc &&
+        cfg.pool_type == nanorpc::rpc::WorkerPoolType::kWorkStealingPool &&
+        cfg.worker_threads > 0) {
+        std::cout << "Worker Steals: " << worker_steals << "\n";
+    }
     std::cout << "Successes: " << successes << " Failures: " << failures
               << " Retries: " << retries << "\n";
     std::cout << "Wall Time (ms): " << wall_ms << "\n";

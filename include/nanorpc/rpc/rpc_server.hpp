@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "nanorpc/concurrent/thread_pool.hpp"
+#include "nanorpc/concurrent/work_stealing_pool.hpp"
 #include "nanorpc/net/event_loop.hpp"
 #include "nanorpc/net/tcp_server.hpp"
 #include "nanorpc/rpc/frame_codec.hpp"
@@ -19,12 +20,18 @@
 
 namespace nanorpc::rpc {
 
+enum class WorkerPoolType : uint8_t {
+    kThreadPool = 0,        // Default: BlockingQueue-backed ThreadPool
+    kWorkStealingPool = 1,  // Per-worker deque WorkStealingPool
+};
+
 struct RpcServerOptions {
     std::string listen_ip{"0.0.0.0"};
     uint16_t listen_port{0};
     std::size_t io_threads{2};
     std::size_t worker_threads{4};  // 0 = run inline on Sub-Reactor I/O thread
     std::size_t max_worker_queue{65536};
+    WorkerPoolType worker_pool_type{WorkerPoolType::kThreadPool};
     bool enable_crc{true};
 
     // Opt-in server-side reliability controls (disabled by default for zero overhead).
@@ -64,6 +71,9 @@ public:
     uint64_t idempotency_cache_misses() const noexcept {
         return idempotency_cache_misses_.load(std::memory_order_relaxed);
     }
+    uint64_t worker_steal_count() const noexcept {
+        return work_stealing_pool_ ? work_stealing_pool_->steal_count() : 0;
+    }
 
 private:
     struct ServiceEntry {
@@ -85,6 +95,7 @@ private:
     RpcServerOptions opts_;
     net::TcpServer tcp_server_;
     std::unique_ptr<concurrent::ThreadPool> worker_pool_;
+    std::unique_ptr<concurrent::WorkStealingPool> work_stealing_pool_;
     std::unordered_map<std::string, ServiceEntry> services_;
     std::unique_ptr<TokenBucketLimiter> rate_limiter_;
     std::unique_ptr<IdempotencyCache> idempotency_cache_;

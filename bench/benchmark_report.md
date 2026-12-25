@@ -145,4 +145,37 @@
 ### 6.7 后续演进方向
 
 1. **`perf` 硬件性能剖析**：在 Linux 容器内以 `perf stat` / `perf record` 采集 IPC、cache-miss 与上下文切换指标，量化 Reactor 与线程池的微架构开销。
-2. **Per-Worker 分片队列 + Work-Stealing**：将 `ThreadPool` 全局队列升级为分片队列与任务窃取，缓解多核扩展时的队列锁竞争。
+2. **Per-Worker 分片队列 + Work-Stealing**：~~将 `ThreadPool` 全局队列升级为分片队列与任务窃取，缓解多核扩展时的队列锁竞争。~~（已于 §7 落地接入 `RpcServer` 并完成对照压测）
+
+---
+
+## 7. `WorkStealingPool` 接入 `RpcServer` 与对照剖析（Apple Silicon macOS `kqueue`）
+
+### 7.1 工程升级与迭代调优
+
+为将 `WorkStealingPool`（`include/nanorpc/concurrent/work_stealing_pool.hpp`）以可选执行器（`RpcServerOptions::worker_pool_type`）接入 `RpcServer`，补齐了生产路径必需的 `max_queue_size` 非阻塞背压与 `try_post_batch`，并经历了一轮「先测出退化 → 定位根因 → 定向优化」闭环：
+
+1. **初版接入暴露退化**：在 `io=4, worker=8` 高扇出 RPC 场景下，初版 `WorkStealingPool` 仅 **428,422 QPS**（低于 `ThreadPool` 同轮表现），窃取高达 109k 次。根因有三：① `try_steal_task()` 扫描其余 `N-1` 个空队列时无条件使用阻塞 `lock_guard`；② 小批次过度切分至所有分片锁；③ `notify_all()` 唤醒全部空闲 worker 引发惊群与空扫。
+2. **针对性优化**：
+   - `alignas(64) WorkerQueue` 消除伪共享，并内置原子 `approx_size`；`try_steal_task()` 先判空再以非阻塞 `std::try_to_lock` 窃取；
+   - 无锁生产者门控（`gate_`）+ Dekker `seq_cst`（`available_` / `sleepers_`）唤醒协议，消除繁忙热路径上的全局 `sleep_mtx_` 锁竞争；
+   - `try_post_batch()` 按 `kMinBatchChunk = 4` 分块派发并按实际投递分片数定向 `notify_one()`，避免惊群；
+   - `worker_loop()` 本地 LIFO 自适应批量弹出（最多一半且上限 `8`），保留较早任务在队头供空闲核 FIFO 窃取。
+
+### 7.2 3 轮交替（`ABABAB`）端到端 RPC 对比实测（Release `-O3 -DNDEBUG`，`crc=1, log=off`）
+
+> 同机 3 轮交替执行取中位数，消除 CPU 睿频与后台调度抖动。
+
+| 场景配置 | 执行器 | 3 轮 QPS 中位数 | 对比 | P50 (µs) | P99 (µs) | P99.9 (µs) | 窃取中位数 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **高扇出多核**（`io=4, worker=8, conns=8, pipe=32, 200k, 64B`） | `ThreadPool` | 450,698 | 基线 | 211 | 852 | 1,239 | 0 |
+| 同上 | **`WorkStealingPool`** | **471,060** | **+4.5%（3/3 轮胜出）** | **221** | **709（-16.8%）** | **1,079（-12.9%）** | 128,720 |
+| **标准低竞争**（`io=2, worker=4, conns=8, pipe=32, 200k, 64B`） | `ThreadPool` | 496,094 | 基线 | 207 | 705 | 1,016 | 0 |
+| 同上 | `WorkStealingPool` | 504,303 | 持平（±噪声内） | 210 | 647 | 969 | 89,087 |
+| **偏斜计算混合**（`io=2, worker=4, 10%×50k hash, 50k req`） | `ThreadPool` | 190,861 | 基线 | 534 | 1,806 | 2,366 | 0 |
+| 同上 | `WorkStealingPool` | 181,497 | 吞吐受 4 核 CPU 瓶颈持平 | 523 | 1,742 | 2,242 | 22,322 |
+
+### 7.3 结论与选型边界
+
+- **高扇出（多 Sub-Reactor + 多 Worker，如 `io=4, w=8` 共 12 线程竞争）**：`WorkStealingPool` 缓解了 `BlockingQueue` 单锁争用，3/3 轮稳定领先，**P99 降低 16.8%、P99.9 降低 12.9%**，较未优化初版（428k QPS）提升 **+10.0%**。
+- **低线程数 / 超短空任务（如 `thread_pool_bench` 中 ~5ns 原子自增任务）**：默认 `ThreadPool` 的单锁批量弹出（`pop_batch(8)`）控制开销更小、延迟方差更稳，因此 `RpcServerOptions` 保持默认 `WorkerPoolType::kThreadPool`，将 `kWorkStealingPool` 作为高核数/高并发场景的可选执行器。

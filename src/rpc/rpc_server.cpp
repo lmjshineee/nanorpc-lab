@@ -53,8 +53,13 @@ RpcServer::RpcServer(net::EventLoop* base_loop, RpcServerOptions opts)
     }
 
     if (opts_.worker_threads > 0) {
-        worker_pool_ = std::make_unique<concurrent::ThreadPool>(
-            opts_.worker_threads, opts_.max_worker_queue);
+        if (opts_.worker_pool_type == WorkerPoolType::kWorkStealingPool) {
+            work_stealing_pool_ = std::make_unique<concurrent::WorkStealingPool>(
+                opts_.worker_threads, opts_.max_worker_queue);
+        } else {
+            worker_pool_ = std::make_unique<concurrent::ThreadPool>(
+                opts_.worker_threads, opts_.max_worker_queue);
+        }
     }
 }
 
@@ -85,9 +90,13 @@ void RpcServer::stop() {
     if (worker_pool_) {
         worker_pool_->shutdown();
     }
+    if (work_stealing_pool_) {
+        work_stealing_pool_->shutdown();
+    }
 }
 
 void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) {
+    const bool use_workers = (worker_pool_ != nullptr) || (work_stealing_pool_ != nullptr);
     std::vector<concurrent::ThreadPool::Task> batch_tasks;
     std::vector<uint64_t> batch_req_ids;
 
@@ -125,7 +134,7 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
             continue;
         }
 
-        if (worker_pool_) {
+        if (use_workers) {
             const uint64_t rid = frame.request_id;
             auto shared_frame = std::make_shared<DecodedFrame>(std::move(frame));
             batch_req_ids.push_back(rid);
@@ -137,8 +146,10 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
         }
     }
 
-    if (worker_pool_ && !batch_tasks.empty()) {
-        const std::size_t accepted = worker_pool_->try_post_batch(batch_tasks);
+    if (use_workers && !batch_tasks.empty()) {
+        const std::size_t accepted = work_stealing_pool_
+                                         ? work_stealing_pool_->try_post_batch(batch_tasks)
+                                         : worker_pool_->try_post_batch(batch_tasks);
         for (std::size_t i = accepted; i < batch_req_ids.size(); ++i) {
             send_error_response(conn, batch_req_ids[i], ERR_INTERNAL, "Server overloaded");
         }
