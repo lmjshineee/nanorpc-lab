@@ -8,7 +8,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -492,6 +494,84 @@ void test_work_stealing_rpc_server() {
     std::cout << "[PASS] RpcServer with WorkStealingPool (multiplexed + bounded overload)\n";
 }
 
+void test_rpc_over_uds_ipv6_and_dns() {
+    std::promise<EventLoop*> base_ready;
+    auto base_ready_fut = base_ready.get_future();
+    std::thread base_thread([&base_ready] {
+        EventLoop loop;
+        base_ready.set_value(&loop);
+        loop.loop();
+    });
+    EventLoop* base_loop = base_ready_fut.get();
+
+    auto run_rpc_case = [base_loop](const std::string& listen_host,
+                                    const std::string& connect_host,
+                                    const std::string& tag) {
+        RpcServerOptions server_opts;
+        server_opts.listen_ip = listen_host;
+        server_opts.listen_port = 0;
+        server_opts.io_threads = 2;
+        server_opts.worker_threads = 2;
+        server_opts.enable_crc = true;
+
+        KvServiceImpl service;
+        RpcServer server(base_loop, server_opts);
+        server.register_service(&service);
+        server.start();
+
+        ConnPoolOptions pool_opts;
+        pool_opts.pool_size = 2;
+        pool_opts.io_threads = 1;
+        pool_opts.connect_timeout_ms = 1000;
+        pool_opts.heartbeat_interval_ms = 5000;
+        pool_opts.enable_crc = true;
+
+        NanoRpcChannel channel(connect_host, server.port(), pool_opts);
+        KvService_Stub stub(&channel);
+
+        {
+            PutRequest req;
+            req.set_key("k:" + tag);
+            req.set_value("v:" + tag);
+            PutResponse resp;
+            NanoRpcController ctrl;
+            ctrl.set_timeout_ms(2000);
+            stub.Put(&ctrl, &req, &resp, nullptr);
+            assert(!ctrl.Failed());
+            assert(!resp.replaced());
+        }
+        {
+            GetRequest req;
+            req.set_key("k:" + tag);
+            GetResponse resp;
+            NanoRpcController ctrl;
+            ctrl.set_timeout_ms(2000);
+            stub.Get(&ctrl, &req, &resp, nullptr);
+            assert(!ctrl.Failed());
+            assert(resp.found());
+            assert(resp.value() == "v:" + tag);
+        }
+
+        channel.shutdown();
+        server.stop();
+    };
+
+    const std::string uds_path =
+        "/tmp/nanorpc_rpc_test_" + std::to_string(::getpid()) + ".sock";
+    const std::string uds_ep = "unix://" + uds_path;
+    run_rpc_case(uds_ep, uds_ep, "uds");
+    struct stat st{};
+    assert(::lstat(uds_path.c_str(), &st) != 0);
+
+    run_rpc_case("::1", "[::1]", "ipv6");
+    run_rpc_case("127.0.0.1", "localhost", "dns_localhost");
+
+    base_loop->quit();
+    base_thread.join();
+
+    std::cout << "[PASS] End-to-end RPC over UDS (AF_UNIX), IPv6 ([::1]), and DNS (localhost)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +622,7 @@ int main() {
     }
 
     test_work_stealing_rpc_server();
+    test_rpc_over_uds_ipv6_and_dns();
 
     std::cout << "All rpc_framework tests passed.\n";
     return 0;

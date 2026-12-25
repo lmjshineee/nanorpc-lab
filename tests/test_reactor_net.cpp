@@ -3,18 +3,22 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
 #include "nanorpc/net/buffer.hpp"
 #include "nanorpc/net/event_loop.hpp"
+#include "nanorpc/net/socket_address.hpp"
 #include "nanorpc/net/tcp_client.hpp"
 #include "nanorpc/net/tcp_server.hpp"
 #include "nanorpc/net/timer_queue.hpp"
@@ -22,6 +26,7 @@
 using namespace std::chrono_literals;
 using nanorpc::net::Buffer;
 using nanorpc::net::EventLoop;
+using nanorpc::net::SocketAddress;
 using nanorpc::net::TcpClient;
 using nanorpc::net::TcpConnectionPtr;
 using nanorpc::net::TcpServer;
@@ -686,6 +691,186 @@ void test_coalesced_send_and_graceful_shutdown() {
     std::cout << "[PASS] Coalesced batch send + graceful shutdown delivers all frames before EOF\n";
 }
 
+void test_socket_address_parsing() {
+    std::string err;
+
+    auto v4 = SocketAddress::resolve("127.0.0.1", 8080, false, &err);
+    assert(v4.size() == 1);
+    assert(v4[0].is_ipv4());
+    assert(v4[0].port() == 8080);
+    assert(v4[0].to_string() == "127.0.0.1:8080");
+
+    auto v6 = SocketAddress::resolve("[::1]", 9090, false, &err);
+    assert(v6.size() == 1);
+    assert(v6[0].is_ipv6());
+    assert(v6[0].port() == 9090);
+    assert(v6[0].to_string() == "[::1]:9090");
+
+    auto v6_wild = SocketAddress::resolve("::", 0, true, &err);
+    assert(v6_wild.size() == 1);
+    assert(v6_wild[0].is_ipv6());
+
+    auto dns = SocketAddress::resolve("localhost", 1234, false, &err);
+    assert(!dns.empty());
+    for (const auto& a : dns) {
+        assert(a.port() == 1234);
+    }
+
+    auto uds = SocketAddress::resolve("unix:///tmp/nanorpc_addr_parse.sock", 0, false, &err);
+    assert(uds.size() == 1);
+    assert(uds[0].is_unix());
+    assert(uds[0].unix_path() == "/tmp/nanorpc_addr_parse.sock");
+    assert(uds[0].to_string() == "unix:///tmp/nanorpc_addr_parse.sock");
+
+    auto empty_uds = SocketAddress::resolve("unix://", 0, false, &err);
+    assert(empty_uds.empty());
+    assert(!err.empty());
+
+    const std::string overlong = "unix:///tmp/" + std::string(200, 'a') + ".sock";
+    auto bad_uds = SocketAddress::resolve(overlong, 0, false, &err);
+    assert(bad_uds.empty());
+    assert(!err.empty());
+
+    std::cout << "[PASS] SocketAddress parsing (IPv4, IPv6, DNS, UDS, bounds validation)\n";
+}
+
+void run_single_echo_roundtrip(const std::string& listen_host,
+                               const std::string& connect_host,
+                               const std::string& payload,
+                               std::string* out_listen_endpoint = nullptr,
+                               std::string* out_client_peer = nullptr) {
+    std::promise<EventLoop*> base_ready;
+    auto base_fut = base_ready.get_future();
+    std::thread base_thread([&base_ready] {
+        EventLoop loop;
+        base_ready.set_value(&loop);
+        loop.loop();
+    });
+    EventLoop* base_loop = base_fut.get();
+
+    {
+        TcpServer server(base_loop, listen_host, 0, "TransportEchoServer");
+        server.set_thread_num(1);
+        server.set_message_callback([](const TcpConnectionPtr& conn, Buffer* buf) {
+            conn->send(buf->retrieve_all_as_string());
+        });
+        server.start();
+
+        const uint16_t port = server.port();
+        if (out_listen_endpoint) {
+            *out_listen_endpoint = server.listen_endpoint();
+        }
+
+        std::promise<EventLoop*> client_ready;
+        auto client_fut = client_ready.get_future();
+        std::thread client_thread([&client_ready] {
+            EventLoop loop;
+            client_ready.set_value(&loop);
+            loop.loop();
+        });
+        EventLoop* client_loop = client_fut.get();
+
+        std::promise<std::string> echoed;
+        auto echoed_fut = echoed.get_future();
+        std::atomic<bool> promised{false};
+        std::string rx_buf;
+
+        auto client = std::make_unique<TcpClient>(client_loop, connect_host, port, "TransportClient");
+        client->enable_retry(true);
+        client->set_connection_callback([&](const TcpConnectionPtr& conn) {
+            if (conn->connected()) {
+                if (out_client_peer) {
+                    *out_client_peer = conn->peer_addr();
+                }
+                conn->send(payload);
+            }
+        });
+        client->set_message_callback([&](const TcpConnectionPtr&, Buffer* buf) {
+            rx_buf.append(buf->retrieve_all_as_string());
+            if (rx_buf.size() >= payload.size() && !promised.exchange(true)) {
+                echoed.set_value(rx_buf);
+            }
+        });
+
+        client->connect();
+        assert(echoed_fut.wait_for(5s) == std::future_status::ready);
+        assert(echoed_fut.get() == payload);
+
+        std::promise<void> destroyed;
+        auto destroyed_fut = destroyed.get_future();
+        client_loop->run_in_loop([&client, &destroyed] {
+            client.reset();
+            destroyed.set_value();
+        });
+        assert(destroyed_fut.wait_for(2s) == std::future_status::ready);
+        destroyed_fut.get();
+        client_loop->quit();
+        client_thread.join();
+
+        server.stop();
+    }
+
+    base_loop->quit();
+    base_thread.join();
+}
+
+void test_uds_ipv6_and_dns_transports() {
+    // 1. Unix Domain Socket echo + automatic socket file cleanup on stop().
+    const std::string uds_path =
+        "/tmp/nanorpc_net_test_" + std::to_string(::getpid()) + ".sock";
+    const std::string uds_ep = "unix://" + uds_path;
+    std::string listen_ep;
+    std::string client_peer;
+    run_single_echo_roundtrip(uds_ep, uds_ep, "hello-over-unix-domain-socket",
+                              &listen_ep, &client_peer);
+    assert(listen_ep == uds_ep);
+    assert(client_peer == uds_ep);
+
+    struct stat st{};
+    assert(::lstat(uds_path.c_str(), &st) != 0);
+
+    // 2. Safety: TcpServer must refuse to unlink an existing regular file at UDS path.
+    const std::string reg_path =
+        "/tmp/nanorpc_not_a_socket_" + std::to_string(::getpid()) + ".tmp";
+    {
+        std::FILE* fp = std::fopen(reg_path.c_str(), "wb");
+        assert(fp != nullptr);
+        std::fwrite("keep", 1, 4, fp);
+        std::fclose(fp);
+    }
+    {
+        EventLoop loop;
+        bool threw = false;
+        try {
+            TcpServer bad(&loop, "unix://" + reg_path, 0, "BadUdsServer");
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        assert(threw);
+        assert(::lstat(reg_path.c_str(), &st) == 0);
+        assert(S_ISREG(st.st_mode));
+    }
+    std::remove(reg_path.c_str());
+
+    // 3. IPv6 loopback echo (listen "::1", connect "[::1]").
+    listen_ep.clear();
+    client_peer.clear();
+    run_single_echo_roundtrip("::1", "[::1]", "hello-over-ipv6", &listen_ep, &client_peer);
+    assert(listen_ep.rfind("[::1]:", 0) == 0);
+    assert(client_peer.rfind("[::1]:", 0) == 0);
+
+    // 4. DNS hostname "localhost" connecting to IPv4-only 127.0.0.1 server
+    //    (verifies multi-address fallback when ::1 precedes 127.0.0.1).
+    listen_ep.clear();
+    client_peer.clear();
+    run_single_echo_roundtrip("127.0.0.1", "localhost", "hello-via-dns-localhost",
+                              &listen_ep, &client_peer);
+    assert(listen_ep.rfind("127.0.0.1:", 0) == 0);
+    assert(client_peer.rfind("127.0.0.1:", 0) == 0);
+
+    std::cout << "[PASS] UDS (AF_UNIX + unlink safety), IPv6 ([::1]), and DNS (localhost fallback)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -693,6 +878,8 @@ int main() {
     test_event_loop_and_timers();
     test_tcp_server_client_sticky_packets();
     test_coalesced_send_and_graceful_shutdown();
+    test_socket_address_parsing();
+    test_uds_ipv6_and_dns_transports();
     std::cout << "All reactor_net tests passed.\n";
     return 0;
 }

@@ -122,6 +122,7 @@ set(NANORPC_CORE_SOURCES
     src/net/buffer.cpp
     src/net/channel.cpp
     src/net/poller.cpp
+    src/net/socket_address.cpp
     src/net/timer_queue.cpp
     src/net/event_loop.cpp
     src/net/tcp_connection.cpp

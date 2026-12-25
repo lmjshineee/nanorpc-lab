@@ -59,6 +59,7 @@ public:
     void stop();
 
     uint16_t port() const noexcept { return tcp_server_.port(); }
+    const std::string& listen_endpoint() const noexcept { return tcp_server_.listen_endpoint(); }
     uint64_t handled_requests() const noexcept {
         return handled_requests_.load(std::memory_order_relaxed);
     }

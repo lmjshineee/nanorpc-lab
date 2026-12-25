@@ -6,7 +6,7 @@
 
 - **零额外重依赖**：核心静态库 `nanorpc::nanorpc` 仅依赖标准线程库与 Protobuf。
 - **跨平台事件驱动**：Linux 原生 `epoll` + `eventfd`，macOS/BSD 原生 `kqueue` + `pipe`。
-- **实测高性能**：经两轮 profiling 调优，64B 流水线小包达 **macOS ~50 万 QPS / Linux `epoll` ~71 万 QPS**，4KB 大包吞吐达 **1,018 MB/s（~8.15 Gbps）**，开启异步日志性能保留 **99.1%**。
+- **实测高性能**：经多轮 profiling 调优，64B 流水线小包达 **macOS TCP ~55 万 QPS / macOS UDS ~78 万 QPS / Linux `epoll` ~71 万 QPS**，4KB 大包吞吐达 **1,018 MB/s（~8.15 Gbps）**，开启异步日志性能保留 **99.1%**。
 - **高可用与严格验证**：内置令牌桶限流、16 分片 LRU+TTL 幂等去重、客户端 `RR`/`SWRR`/`P2C` 负载均衡与故障摘除/failover；8 套单测与端到端可靠性测试全量通过 **Release + ASan/UBSan + TSan**。
 
 ## 架构概览
@@ -40,6 +40,7 @@ Server: Main Reactor (accept) ──► Sub-Reactors (epoll / kqueue, 64KB readv
 - **`include/nanorpc/net/` & `src/net/`（阶段 4：主从多 Reactor 网络底座）**
   - Linux `EPollPoller`（`epoll` + `eventfd`）与 macOS/BSD `KQueuePoller`（`kqueue` + `pipe`）
   - `EventLoop`：唤醒合并（Wakeup Coalescing）+ 输出聚合延迟批量刷新（Deferred Batch Flush，64KB 阈值立即刷盘，`shutdown_in_loop` 先排空再 `SHUT_WR`）；`wakeup_mtx_` 串行化跨线程关闭与唤醒
+  - `SocketAddress`：统一支持 IPv4、IPv6（`::1`/`[::1]`/`::`）、DNS 主机名（`getaddrinfo` 多地址回退）与 Unix Domain Socket（`unix:///path/to.sock`，安全 `lstat` 清理与停机自动 `unlink`）
   - `Buffer`（64KB 栈 `extrabuf` `readv` 聚散读）、`Channel`（`weak_ptr tie` 生命周期防护）、`TimerQueue`（零系统调用最小堆定时器）、`TcpServer` / `TcpClient`
 - **`proto/`、`include/nanorpc/rpc/` & `src/rpc/`（阶段 5：Protobuf RPC 与可靠性治理）**
   - 24B 定长二进制帧（`Magic` + `Version` + `Flags` + `RequestId(8B)` + `MetaLen` + `BodyLen` + `CRC32`）+ `RpcMeta` + Protobuf 载荷
@@ -55,10 +56,11 @@ Server: Main Reactor (accept) ──► Sub-Reactors (epoll / kqueue, 64KB readv
 
 | 平台与场景 | QPS (req/s) | 吞吐 (MB/s) | P50 / P99 (µs) |
 | :--- | ---: | ---: | ---: |
+| macOS `kqueue` + UDS（`worker=4, 64B, pipeline=32, log=off`） | **780,491** | 154.08 | **136 / 353** |
 | Linux `epoll`（`worker=0 inline, 64B, pipeline=32, log=off`） | **711,386** | 140.44 | 146 / 395 |
 | Linux `epoll`（`worker=4, 64B, pipeline=32, log=async`） | **521,662** | 102.98 | 211 / 498 |
-| macOS `kqueue`（`worker=4, 64B, pipeline=32, log=off`） | **499,109** | 98.53 | 208 / 778 |
-| macOS `kqueue`（`worker=4, 4096B, pipeline=32, log=off`） | **129,080** | **1,018.41** | 853 / 2,852 |
+| macOS `kqueue` + TCP（`worker=4, 64B, pipeline=32, log=off`） | **558,282** | 110.21 | 185 / 667 |
+| macOS `kqueue` + TCP（`worker=4, 4096B, pipeline=32, log=off`） | **129,080** | **1,018.41** | 853 / 2,852 |
 
 ## 快速构建与验证
 
@@ -101,6 +103,7 @@ ctest --test-dir build_asan --output-on-failure
 
 ```bash
 ./build/rpc_bench --io-threads=2 --worker-threads=4 --client-threads=4 --conns=8 --pipeline=32 --requests=200000 --payload=64
+./build/rpc_bench --transport=unix --io-threads=2 --worker-threads=4 --client-threads=4 --conns=8 --pipeline=32 --requests=200000 --payload=64
 ./build/rpc_bench --pool=work_stealing --io-threads=4 --worker-threads=8 --client-threads=4 --conns=8 --pipeline=32 --requests=200000 --payload=64
 ./build/thread_pool_bench
 

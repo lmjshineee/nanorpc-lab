@@ -42,8 +42,16 @@ enum class BenchLogMode {
     kAsync,
 };
 
+enum class BenchTransport {
+    kTcp,
+    kIpv6,
+    kUnix,
+};
+
 struct BenchConfig {
     BenchMode mode{BenchMode::kInproc};
+    BenchTransport transport{BenchTransport::kTcp};
+    std::string unix_path;
     std::string host{"127.0.0.1"};
     uint16_t port{9090};
     std::size_t io_threads{2};
@@ -66,7 +74,9 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage: " << prog << " [options]\n"
         << "  --mode=inproc|remote            (default: inproc)\n"
-        << "  --host=127.0.0.1\n"
+        << "  --transport=tcp|ipv6|unix       (default: tcp; inproc mode)\n"
+        << "  --unix-path=/tmp/nanorpc.sock   (optional path when --transport=unix)\n"
+        << "  --host=127.0.0.1                (supports IPv4/IPv6/DNS or unix:///path)\n"
         << "  --port=9090\n"
         << "  --io-threads=2\n"
         << "  --worker-threads=4              (0 = inline on I/O thread)\n"
@@ -135,6 +145,19 @@ ParseResult parse_config(int argc, char** argv, BenchConfig& cfg) {
                 std::cerr << "Invalid --mode: " << val << "\n";
                 return ParseResult::kError;
             }
+        } else if (key == "transport") {
+            if (val == "tcp") {
+                cfg.transport = BenchTransport::kTcp;
+            } else if (val == "ipv6") {
+                cfg.transport = BenchTransport::kIpv6;
+            } else if (val == "unix") {
+                cfg.transport = BenchTransport::kUnix;
+            } else {
+                std::cerr << "Invalid --transport: " << val << "\n";
+                return ParseResult::kError;
+            }
+        } else if (key == "unix-path") {
+            cfg.unix_path = val;
         } else if (key == "host") {
             cfg.host = val;
         } else if (key == "port") {
@@ -241,6 +264,18 @@ ParseResult parse_config(int argc, char** argv, BenchConfig& cfg) {
 
 const char* mode_name(BenchMode mode) {
     return mode == BenchMode::kInproc ? "inproc" : "remote";
+}
+
+const char* transport_name(BenchTransport transport) {
+    switch (transport) {
+        case BenchTransport::kTcp:
+            return "tcp";
+        case BenchTransport::kIpv6:
+            return "ipv6";
+        case BenchTransport::kUnix:
+            return "unix";
+    }
+    return "tcp";
 }
 
 const char* log_mode_name(BenchLogMode mode) {
@@ -535,10 +570,21 @@ int main(int argc, char** argv) {
     std::unique_ptr<BenchServiceImpl> service;
 
     uint16_t port = cfg.port;
-    const std::string connect_host =
-        (cfg.mode == BenchMode::kInproc) ? "127.0.0.1" : cfg.host;
+    std::string connect_host = cfg.host;
 
     if (cfg.mode == BenchMode::kInproc) {
+        if (cfg.transport == BenchTransport::kUnix) {
+            const std::string path =
+                cfg.unix_path.empty()
+                    ? ("/tmp/nanorpc_bench_" + std::to_string(::getpid()) + ".sock")
+                    : cfg.unix_path;
+            connect_host = "unix://" + path;
+        } else if (cfg.transport == BenchTransport::kIpv6) {
+            connect_host = "::1";
+        } else {
+            connect_host = "127.0.0.1";
+        }
+
         auto loop_fut = loop_ready.get_future();
         base_thread = std::thread([&loop_ready] {
             nanorpc::net::EventLoop loop;
@@ -550,7 +596,7 @@ int main(int argc, char** argv) {
         service = std::make_unique<BenchServiceImpl>(cfg.log, cfg.skew_pct, cfg.skew_iters);
 
         nanorpc::rpc::RpcServerOptions server_opts;
-        server_opts.listen_ip = "127.0.0.1";
+        server_opts.listen_ip = connect_host;
         server_opts.listen_port = 0;
         server_opts.io_threads = cfg.io_threads;
         server_opts.worker_threads = cfg.worker_threads;
@@ -566,6 +612,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "Config: mode=" << mode_name(cfg.mode)
+              << " transport=" << transport_name(cfg.transport)
               << " host=" << connect_host
               << " port=" << port
               << " io_threads=" << cfg.io_threads

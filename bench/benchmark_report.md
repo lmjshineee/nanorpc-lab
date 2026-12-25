@@ -179,3 +179,34 @@
 
 - **高扇出（多 Sub-Reactor + 多 Worker，如 `io=4, w=8` 共 12 线程竞争）**：`WorkStealingPool` 缓解了 `BlockingQueue` 单锁争用，3/3 轮稳定领先，**P99 降低 16.8%、P99.9 降低 12.9%**，较未优化初版（428k QPS）提升 **+10.0%**。
 - **低线程数 / 超短空任务（如 `thread_pool_bench` 中 ~5ns 原子自增任务）**：默认 `ThreadPool` 的单锁批量弹出（`pop_batch(8)`）控制开销更小、延迟方差更稳，因此 `RpcServerOptions` 保持默认 `WorkerPoolType::kThreadPool`，将 `kWorkStealingPool` 作为高核数/高并发场景的可选执行器。
+
+---
+
+## 8. 传输层扩展（IPv4 vs IPv6 vs Unix Domain Socket）对照实测
+
+### 8.1 传输层能力补齐
+
+新增统一地址抽象 `SocketAddress`（`include/nanorpc/net/socket_address.hpp`、`src/net/socket_address.cpp`），在不破坏既有 API 的前提下为 `TcpServer` / `TcpClient` / `ConnPool` / `RpcServer` / `NanoRpcChannel` / `BalancedRpcChannel` 全链路补齐：
+
+1. **Unix Domain Socket (`AF_UNIX`)**：识别 `unix:///path/to.sock` 端点，校验 `sun_path` 长度上限，服务端 `bind` 前仅在 `lstat` 确认 `S_ISSOCK` 时安全清理陈旧 socket 文件（绝不误删普通文件），`stop()` 时自动 `unlink`；`TcpConnection` 仅对 IPv4/IPv6 设置 `TCP_NODELAY`/`SO_KEEPALIVE`。
+2. **IPv6 (`AF_INET6`)**：支持 `::1`、`[::1]` 与通配 `::`（设置 `IPV6_V6ONLY = 0` 双栈兼容），服务端 `getsockname`/`accept` 统一改用 `sockaddr_storage`。
+3. **DNS (`getaddrinfo`) 与多地址回退**：客户端解析主机名（如 `localhost`）返回多个候选地址（如 `[::1, 127.0.0.1]`）时，某地址建连失败后立即按序回退至下一候选地址，全部失败才进入指数退避重连。
+
+### 8.2 3 轮交替（`ABCABCABC`）实测对比（macOS `kqueue`, Release `-O3 -DNDEBUG`, `crc=1, log=off`）
+
+| 场景配置 | 传输层 | 3 轮 QPS 中位数 | 相对 IPv4 | 吞吐 (MB/s) | P50 (µs) | P99 (µs) | P99.9 (µs) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **同步低延迟**（`pipeline=1, conns=4, io=2, w=4, 50k, 64B`） | IPv4 TCP (`127.0.0.1`) | 74,161 | 基线 | 14.64 | 51 | 98 | 120 |
+| 同上 | IPv6 TCP (`::1`) | 71,456 | -3.6% | 14.11 | 52 | 96 | 118 |
+| 同上 | **Unix Socket (`unix://`)** | **102,936** | **+38.8%** | **20.32** | **35（-31.4%）** | **73（-25.5%）** | **96（-20.0%）** |
+| **异步小包流水线**（`pipeline=32, conns=8, io=2, w=4, 200k, 64B`） | IPv4 TCP (`127.0.0.1`) | 558,282 | 基线 | 110.21 | 185 | 667 | 900 |
+| 同上 | IPv6 TCP (`::1`) | 501,514 | -10.2% | 99.00 | 215 | 553 | 766 |
+| 同上 | **Unix Socket (`unix://`)** | **780,491** | **+39.8%** | **154.08** | **136（-26.5%）** | **353（-47.1%）** | **471（-47.7%）** |
+| **4KB 大包吞吐**（`pipeline=32, conns=8, io=2, w=4, 100k, 4096B`） | IPv4 TCP (`127.0.0.1`) | 122,001 | 基线 | 962.56 | 892 | 2,682 | 3,367 |
+| 同上 | IPv6 TCP (`::1`) | 128,318 | +5.2% | 1,012.40 | 878 | 2,617 | 3,354 |
+| 同上 | Unix Socket (`unix://`) | 126,448 | +3.6% | 997.64 | 827 | 2,854 | 3,938 |
+
+### 8.3 根因剖析
+
+- **64B 小包 UDS 全面大胜（吞吐 +39.8%、同步 RTT -31.4%、流水线 P99 -47.1%）**：小包场景的每请求开销集中在内核 TCP/IP 协议栈（TCP 状态机、IP 头封装、环回路由与软中断）；`AF_UNIX` 绕开整个网络协议栈，直接在内核 socket 缓冲区之间拷贝字节流，显著缩短单次 RTT 并释放 CPU。
+- **4KB 大包三者收敛在 ~1 GB/s（~8 Gbps）**：单帧体积扩大 64 倍后，瓶颈从“每包协议头固定开销”转移到**用户态/内核态数据拷贝带宽、IEEE CRC32 计算与 Protobuf 序列化/反序列化**，因此 TCP / IPv6 / UDS 的吞吐差距收敛至测量波动区间内。

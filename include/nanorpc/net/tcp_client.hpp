@@ -2,11 +2,14 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
+#include "nanorpc/net/socket_address.hpp"
 #include "nanorpc/net/tcp_connection.hpp"
 #include "nanorpc/net/timer_queue.hpp"
 
@@ -54,6 +57,7 @@ public:
 
 private:
     void start_connect_in_loop();
+    void try_connect_next_in_loop();
     void handle_connect_writable(int sockfd);
     void handle_connect_error(int sockfd);
     void finish_connect_success(int sockfd);
@@ -71,6 +75,9 @@ private:
     bool connecting_{false};
     int connecting_fd_{-1};
     std::unique_ptr<Channel> connecting_channel_;
+    std::vector<SocketAddress> resolved_addrs_;
+    std::size_t addr_idx_{0};
+    std::string active_peer_;
     TimerId retry_timer_id_{0};
     int retry_delay_ms_{100};
     uint64_t next_conn_id_{1};

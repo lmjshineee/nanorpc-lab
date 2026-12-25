@@ -16,8 +16,15 @@ namespace {
 
 void configure_tcp_socket(int fd) {
     int opt = 1;
-    ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
-    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+    struct sockaddr_storage local{};
+    socklen_t local_len = sizeof(local);
+    const bool is_ip =
+        ::getsockname(fd, reinterpret_cast<struct sockaddr*>(&local), &local_len) == 0 &&
+        (local.ss_family == AF_INET || local.ss_family == AF_INET6);
+    if (is_ip) {
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
+        ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+    }
 #if defined(SO_NOSIGPIPE)
     ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &opt, sizeof(opt));
 #endif
