@@ -1,14 +1,13 @@
 #include "nanorpc/net/tcp_client.hpp"
 #include "nanorpc/net/channel.hpp"
 #include "nanorpc/net/event_loop.hpp"
+#include "nanorpc/net/socket_address.hpp"
 #include "nanorpc/log/async_logger.hpp"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -111,38 +110,58 @@ void TcpClient::start_connect_in_loop() {
         return;
     }
 
-    int sockfd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd < 0) {
+    std::string resolve_err;
+    resolved_addrs_ =
+        SocketAddress::resolve(server_ip_, server_port_, /*passive=*/false, &resolve_err);
+    addr_idx_ = 0;
+    if (resolved_addrs_.empty()) {
+        LOG_ERROR("TcpClient [%s] failed to resolve %s:%u: %s",
+                  name_.c_str(), server_ip_.c_str(), static_cast<unsigned>(server_port_),
+                  resolve_err.c_str());
         schedule_reconnect();
         return;
     }
-    make_nonblock_cloexec(sockfd);
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(server_port_);
-    if (::inet_pton(AF_INET, server_ip_.c_str(), &addr.sin_addr) <= 0) {
+    try_connect_next_in_loop();
+}
+
+void TcpClient::try_connect_next_in_loop() {
+    while (addr_idx_ < resolved_addrs_.size()) {
+        if (!connect_requested_.load(std::memory_order_acquire) || connecting_ || is_connected()) {
+            return;
+        }
+
+        const SocketAddress& addr = resolved_addrs_[addr_idx_++];
+        int sockfd = ::socket(addr.family(), SOCK_STREAM, 0);
+        if (sockfd < 0) {
+            continue;
+        }
+        make_nonblock_cloexec(sockfd);
+
+        const int rc = ::connect(sockfd, addr.sockaddr(), addr.socklen());
+        const int saved_errno = (rc == 0) ? 0 : errno;
+
+        if (rc == 0) {
+            active_peer_ = addr.to_string();
+            finish_connect_success(sockfd);
+            return;
+        }
+        if (saved_errno == EINPROGRESS || saved_errno == EINTR || saved_errno == EISCONN) {
+            connecting_ = true;
+            connecting_fd_ = sockfd;
+            active_peer_ = addr.to_string();
+            connecting_channel_ = std::make_unique<Channel>(loop_, sockfd);
+            connecting_channel_->set_write_callback(
+                [this, sockfd] { handle_connect_writable(sockfd); });
+            connecting_channel_->set_error_callback(
+                [this, sockfd] { handle_connect_error(sockfd); });
+            connecting_channel_->enable_writing();
+            return;
+        }
         ::close(sockfd);
-        LOG_ERROR("TcpClient [%s] invalid IP: %s", name_.c_str(), server_ip_.c_str());
-        return;
     }
 
-    const int rc = ::connect(sockfd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-    const int saved_errno = (rc == 0) ? 0 : errno;
-
-    if (rc == 0) {
-        finish_connect_success(sockfd);
-    } else if (saved_errno == EINPROGRESS || saved_errno == EINTR || saved_errno == EISCONN) {
-        connecting_ = true;
-        connecting_fd_ = sockfd;
-        connecting_channel_ = std::make_unique<Channel>(loop_, sockfd);
-        connecting_channel_->set_write_callback([this, sockfd] { handle_connect_writable(sockfd); });
-        connecting_channel_->set_error_callback([this, sockfd] { handle_connect_error(sockfd); });
-        connecting_channel_->enable_writing();
-    } else {
-        ::close(sockfd);
-        schedule_reconnect();
-    }
+    schedule_reconnect();
 }
 
 void TcpClient::handle_connect_writable(int sockfd) {
@@ -161,7 +180,7 @@ void TcpClient::handle_connect_writable(int sockfd) {
 
     if (err != 0) {
         ::close(sockfd);
-        schedule_reconnect();
+        try_connect_next_in_loop();
         return;
     }
 
@@ -176,7 +195,7 @@ void TcpClient::handle_connect_error(int sockfd) {
     connecting_ = false;
     connecting_fd_ = -1;
     ::close(sockfd);
-    schedule_reconnect();
+    try_connect_next_in_loop();
 }
 
 void TcpClient::finish_connect_success(int sockfd) {
@@ -186,7 +205,9 @@ void TcpClient::finish_connect_success(int sockfd) {
     }
     retry_delay_ms_ = 100;
 
-    std::string peer = server_ip_ + ":" + std::to_string(server_port_);
+    std::string peer = active_peer_.empty()
+                           ? (server_ip_ + ":" + std::to_string(server_port_))
+                           : active_peer_;
     std::string conn_name = name_ + "#" + std::to_string(next_conn_id_++);
     auto conn = std::make_shared<TcpConnection>(loop_, conn_name, sockfd, peer);
     conn->set_connection_callback(connection_cb_);

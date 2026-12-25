@@ -39,6 +39,7 @@ public:
     void stop();
 
     uint16_t port() const noexcept { return bound_port_; }
+    const std::string& listen_endpoint() const noexcept { return listen_endpoint_; }
     const std::string& name() const noexcept { return name_; }
 
 private:
@@ -50,7 +51,10 @@ private:
     EventLoop* base_loop_;
     const std::string name_;
     int listen_fd_{-1};
+    int listen_family_{0};
     uint16_t bound_port_{0};
+    std::string unix_path_;
+    std::string listen_endpoint_;
     std::unique_ptr<Channel> accept_channel_;
 
     std::size_t num_threads_{0};

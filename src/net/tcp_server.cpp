@@ -1,9 +1,9 @@
 #include "nanorpc/net/tcp_server.hpp"
 #include "nanorpc/net/channel.hpp"
 #include "nanorpc/net/event_loop.hpp"
+#include "nanorpc/net/socket_address.hpp"
 #include "nanorpc/log/async_logger.hpp"
 
-#include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <stdexcept>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace nanorpc::net {
@@ -36,40 +37,81 @@ TcpServer::TcpServer(EventLoop* base_loop,
                      std::string name)
     : base_loop_(base_loop),
       name_(std::move(name)) {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) {
-        throw std::runtime_error("TcpServer::socket() failed");
+    std::string resolve_err;
+    const std::vector<SocketAddress> candidates =
+        SocketAddress::resolve(listen_ip, listen_port, /*passive=*/true, &resolve_err);
+    if (candidates.empty()) {
+        throw std::runtime_error("TcpServer invalid listen address (" + listen_ip + "): " +
+                                 resolve_err);
     }
-    make_nonblock_cloexec(listen_fd_);
 
-    int opt = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    std::string last_err;
+    for (const SocketAddress& bind_addr : candidates) {
+        int fd = ::socket(bind_addr.family(), SOCK_STREAM, 0);
+        if (fd < 0) {
+            last_err = std::string("socket() failed: ") + std::strerror(errno);
+            continue;
+        }
+        make_nonblock_cloexec(fd);
+
+        if (bind_addr.is_unix()) {
+            const std::string& path = bind_addr.unix_path();
+            struct stat st{};
+            if (::lstat(path.c_str(), &st) == 0) {
+                if (!S_ISSOCK(st.st_mode)) {
+                    ::close(fd);
+                    throw std::runtime_error(
+                        "TcpServer UDS path exists and is not a socket: " + path);
+                }
+                if (::unlink(path.c_str()) < 0) {
+                    const std::string err = std::strerror(errno);
+                    ::close(fd);
+                    throw std::runtime_error("TcpServer unlink stale UDS failed: " + err);
+                }
+            }
+        } else {
+            int opt = 1;
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 #if defined(SO_REUSEPORT)
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+            ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
 #endif
+            if (bind_addr.is_ipv6() && (listen_ip == "::" || listen_ip == "[::]")) {
+                int v6only = 0;
+                ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+            }
+        }
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(listen_port);
-    if (listen_ip.empty() || listen_ip == "0.0.0.0") {
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (::inet_pton(AF_INET, listen_ip.c_str(), &addr.sin_addr) <= 0) {
-        ::close(listen_fd_);
-        throw std::runtime_error("TcpServer invalid listen IP: " + listen_ip);
+        if (::bind(fd, bind_addr.sockaddr(), bind_addr.socklen()) < 0) {
+            last_err = std::string("bind() failed: ") + std::strerror(errno);
+            ::close(fd);
+            continue;
+        }
+
+        listen_fd_ = fd;
+        listen_family_ = bind_addr.family();
+        if (bind_addr.is_unix()) {
+            unix_path_ = bind_addr.unix_path();
+            bound_port_ = 0;
+            listen_endpoint_ = bind_addr.to_string();
+        } else {
+            struct sockaddr_storage bound{};
+            socklen_t bound_len = sizeof(bound);
+            if (::getsockname(listen_fd_, reinterpret_cast<struct sockaddr*>(&bound),
+                              &bound_len) == 0) {
+                const SocketAddress actual = SocketAddress::from_sockaddr(
+                    reinterpret_cast<const struct sockaddr*>(&bound), bound_len);
+                bound_port_ = actual.port();
+                listen_endpoint_ = actual.to_string();
+            } else {
+                bound_port_ = listen_port;
+                listen_endpoint_ = bind_addr.to_string();
+            }
+        }
+        break;
     }
 
-    if (::bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
-        const std::string err = std::strerror(errno);
-        ::close(listen_fd_);
-        throw std::runtime_error("TcpServer::bind() failed: " + err);
-    }
-
-    struct sockaddr_in bound{};
-    socklen_t bound_len = sizeof(bound);
-    if (::getsockname(listen_fd_, reinterpret_cast<struct sockaddr*>(&bound), &bound_len) == 0) {
-        bound_port_ = ntohs(bound.sin_port);
-    } else {
-        bound_port_ = listen_port;
+    if (listen_fd_ < 0) {
+        throw std::runtime_error("TcpServer::" + last_err);
     }
 
     accept_channel_ = std::make_unique<Channel>(base_loop_, listen_fd_);
@@ -157,6 +199,10 @@ void TcpServer::stop() {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
+    if (!unix_path_.empty()) {
+        ::unlink(unix_path_.c_str());
+        unix_path_.clear();
+    }
 }
 
 EventLoop* TcpServer::get_next_loop() {
@@ -170,7 +216,7 @@ EventLoop* TcpServer::get_next_loop() {
 
 void TcpServer::handle_accept() {
     while (true) {
-        struct sockaddr_in peer{};
+        struct sockaddr_storage peer{};
         socklen_t peer_len = sizeof(peer);
         int conn_fd = ::accept(listen_fd_, reinterpret_cast<struct sockaddr*>(&peer), &peer_len);
         if (conn_fd < 0) {
@@ -185,9 +231,14 @@ void TcpServer::handle_accept() {
         }
         make_nonblock_cloexec(conn_fd);
 
-        char ip_buf[INET_ADDRSTRLEN] = {0};
-        ::inet_ntop(AF_INET, &peer.sin_addr, ip_buf, sizeof(ip_buf));
-        std::string peer_str = std::string(ip_buf) + ":" + std::to_string(ntohs(peer.sin_port));
+        std::string peer_str;
+        if (listen_family_ == AF_UNIX) {
+            peer_str = listen_endpoint_;
+        } else {
+            peer_str = SocketAddress::from_sockaddr(
+                           reinterpret_cast<const struct sockaddr*>(&peer), peer_len)
+                           .to_string();
+        }
 
         std::string conn_name = name_ + "-" + std::to_string(next_conn_id_++);
         EventLoop* io_loop = get_next_loop();
