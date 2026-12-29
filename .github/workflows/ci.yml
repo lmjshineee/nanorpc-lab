@@ -161,28 +161,28 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   macos:
-    name: macOS ${{ matrix.label }} (AppleClang)
+    name: macOS Release + ASan + TSan (AppleClang)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Release
-            flags: -DCMAKE_BUILD_TYPE=Release
-          - label: ASan+UBSan
-            flags: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNANORPC_ENABLE_ASAN=ON
-          - label: TSan
-            flags: -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNANORPC_ENABLE_TSAN=ON
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: brew install protobuf cmake
 
-      - name: Configure and build
+      - name: Release build and tests (8/8)
         run: |
-          cmake -S . -B build ${{ matrix.flags }}
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build --output-on-failure
 
-      - name: Run tests
-        run: ctest --test-dir build --output-on-failure
+      - name: ASan+UBSan build and tests (8/8)
+        run: |
+          cmake -S . -B build_asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNANORPC_ENABLE_ASAN=ON
+          cmake --build build_asan -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build_asan --output-on-failure
+
+      - name: TSan build and tests (8/8)
+        run: |
+          cmake -S . -B build_tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DNANORPC_ENABLE_TSAN=ON
+          cmake --build build_tsan -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build_tsan --output-on-failure
