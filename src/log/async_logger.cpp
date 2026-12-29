@@ -1,5 +1,6 @@
 #include "nanorpc/log/async_logger.hpp"
 
+#include <algorithm>
 #include <cstdarg>
 #include <ctime>
 #include <functional>
@@ -9,6 +10,8 @@
 namespace nanorpc::log {
 
 namespace {
+
+thread_local std::string_view g_tls_trace_id{};
 
 const char* level_to_str(LogLevel level) noexcept {
     switch (level) {
@@ -37,6 +40,19 @@ uint32_t short_thread_id() noexcept {
 }
 
 }  // namespace
+
+std::string_view current_trace_id() noexcept {
+    return g_tls_trace_id;
+}
+
+ScopedTraceId::ScopedTraceId(std::string_view trace_id) noexcept
+    : prev_(g_tls_trace_id) {
+    g_tls_trace_id = trace_id;
+}
+
+ScopedTraceId::~ScopedTraceId() noexcept {
+    g_tls_trace_id = prev_;
+}
 
 AsyncLogger& AsyncLogger::instance() {
     static AsyncLogger logger;
@@ -154,12 +170,25 @@ void AsyncLogger::logf(LogLevel level, const char* file, int line, const char* f
 #endif
 
     char stack_buf[1024];
-    int header_len = std::snprintf(
-        stack_buf, sizeof(stack_buf),
-        "%04d-%02d-%02d %02d:%02d:%02d.%06d [%s] [tid:%05x] %s:%d - ",
-        tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
-        tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, rem_us,
-        level_to_str(level), short_thread_id(), basename_of(file), line);
+    const std::string_view trace = g_tls_trace_id;
+    int header_len = 0;
+    if (trace.empty()) {
+        header_len = std::snprintf(
+            stack_buf, sizeof(stack_buf),
+            "%04d-%02d-%02d %02d:%02d:%02d.%06d [%s] [tid:%05x] %s:%d - ",
+            tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+            tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, rem_us,
+            level_to_str(level), short_thread_id(), basename_of(file), line);
+    } else {
+        const int trace_len = static_cast<int>(std::min<std::size_t>(trace.size(), 128));
+        header_len = std::snprintf(
+            stack_buf, sizeof(stack_buf),
+            "%04d-%02d-%02d %02d:%02d:%02d.%06d [%s] [tid:%05x] [trace:%.*s] %s:%d - ",
+            tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
+            tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, rem_us,
+            level_to_str(level), short_thread_id(),
+            trace_len, trace.data(), basename_of(file), line);
+    }
     if (header_len < 0) {
         return;
     }

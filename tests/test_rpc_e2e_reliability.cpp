@@ -80,6 +80,12 @@ public:
 
         response->set_payload(name_ + ":" + request->payload());
         response->set_server_attempt_seen(nano_ctrl ? nano_ctrl->attempts_used() : 0);
+        if (nano_ctrl) {
+            nano_ctrl->set_response_header("x-backend", name_);
+            if (auto tenant = nano_ctrl->get_request_header("x-tenant")) {
+                nano_ctrl->set_response_header("x-echo-tenant", *tenant);
+            }
+        }
 
         if (nano_ctrl && request->fail_until_attempt() > 0 &&
             nano_ctrl->attempts_used() < request->fail_until_attempt()) {
@@ -971,6 +977,92 @@ void test_balanced_multi_failure_and_cancellation() {
     std::cout << "[PASS] BalancedRpcChannel 2-of-3 dead failover + cancellation\n";
 }
 
+// ---------------------------------------------------------------------------
+// 3g. Trace & headers preserved across IdempotencyCache replay and failover
+// ---------------------------------------------------------------------------
+void test_metadata_idempotency_replay_and_balanced_failover() {
+    // Part A: IdempotencyCache replay preserves response headers and trace_id.
+    {
+        RpcServerOptions opts = make_server_opts();
+        opts.enable_idempotency_cache = true;
+        opts.idempotency_ttl_ms = 30000;
+        TestKvService svc("idem-node");
+        ServerInstance server(&svc, opts);
+
+        NanoRpcChannel channel("127.0.0.1", server.port(), make_pool_opts());
+        KvService_Stub stub(&channel);
+
+        const std::string trace = NanoRpcController::generate_trace_id();
+        EchoRequest req;
+        req.set_payload("cached_meta");
+        req.set_fail_until_attempt(2);  // attempt 1 executes + caches + drops wire response
+        EchoResponse resp;
+        NanoRpcController ctrl;
+        ctrl.set_timeout_ms(60);
+        ctrl.set_max_retries(2);
+        ctrl.set_retry_backoff_ms(10);
+        ctrl.set_idempotent(true);
+        ctrl.set_trace_id(trace);
+        ctrl.set_request_header("x-tenant", "idem-co");
+
+        stub.Echo(&ctrl, &req, &resp, nullptr);
+        verify_echo_ok(ctrl, resp, "cached_meta");
+        assert(svc.exec_count("cached_meta") == 1);
+        assert(server.server()->idempotency_cache_hits() >= 1);
+        assert(ctrl.trace_id() == trace);
+        assert(ctrl.get_response_header("x-backend") == "idem-node");
+        assert(ctrl.get_response_header("x-echo-tenant") == "idem-co");
+
+        channel.shutdown();
+    }
+
+    // Part B: BalancedRpcChannel failover preserves trace_id + request headers
+    //         and returns the surviving backend's response headers.
+    {
+        std::vector<std::unique_ptr<TestKvService>> services;
+        std::vector<std::unique_ptr<ServerInstance>> servers;
+        for (int i = 0; i < 2; ++i) {
+            services.push_back(std::make_unique<TestKvService>("meta-be-" + std::to_string(i)));
+            servers.push_back(
+                std::make_unique<ServerInstance>(services.back().get(), make_server_opts()));
+        }
+
+        BalancedChannelOptions bopts;
+        bopts.pool_opts = make_pool_opts();
+        bopts.pool_opts.connect_timeout_ms = 300;
+        bopts.unhealthy_failure_threshold = 2;
+        bopts.enable_failover = true;
+
+        auto lb = std::make_shared<RoundRobinBalancer>();
+        BalancedRpcChannel channel(lb, make_endpoints(servers), bopts);
+        KvService_Stub stub(&channel);
+
+        servers[0]->stop();
+
+        const std::string trace = NanoRpcController::generate_trace_id();
+        EchoRequest req;
+        req.set_payload("failover_meta");
+        EchoResponse resp;
+        NanoRpcController ctrl;
+        ctrl.set_timeout_ms(120);
+        ctrl.set_max_retries(2);
+        ctrl.set_retry_backoff_ms(5);
+        ctrl.set_idempotent(true);
+        ctrl.set_trace_id(trace);
+        ctrl.set_request_header("x-tenant", "failover-co");
+
+        stub.Echo(&ctrl, &req, &resp, nullptr);
+        verify_echo_ok(ctrl, resp, "failover_meta");
+        assert(ctrl.trace_id() == trace);
+        assert(ctrl.get_response_header("x-backend") == "meta-be-1");
+        assert(ctrl.get_response_header("x-echo-tenant") == "failover-co");
+
+        channel.shutdown();
+    }
+
+    std::cout << "[PASS] trace_id & headers preserved across IdempotencyCache replay & BalancedRpcChannel failover\n";
+}
+
 }  // namespace
 
 int main() {
@@ -982,6 +1074,7 @@ int main() {
     test_balanced_failover_ejection_and_recovery();
     test_balanced_concurrent_async_shutdown_stress();
     test_balanced_multi_failure_and_cancellation();
+    test_metadata_idempotency_replay_and_balanced_failover();
     std::cout << "test_rpc_e2e_reliability: ALL TESTS PASSED\n";
     return 0;
 }

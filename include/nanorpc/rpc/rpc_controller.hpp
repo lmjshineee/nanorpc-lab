@@ -2,15 +2,21 @@
 
 #include <cstdint>
 #include <google/protobuf/service.h>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 
 #include "rpc_meta.pb.h"
 
 namespace nanorpc::rpc {
 
-// Per-RPC invocation configuration (timeout, retries, backoff, idempotency) and result telemetry.
+// Per-RPC invocation configuration (timeout, retries, backoff, idempotency),
+// distributed trace/header metadata, and result telemetry.
 class NanoRpcController : public google::protobuf::RpcController {
 public:
+    using HeaderMap = std::unordered_map<std::string, std::string>;
+
     NanoRpcController() = default;
     ~NanoRpcController() override = default;
 
@@ -34,6 +40,26 @@ public:
 
     void set_idempotent(bool val) noexcept { idempotent_ = val; }
     bool idempotent() const noexcept { return idempotent_; }
+
+    // Distributed tracing and request/response metadata headers.
+    static std::string generate_trace_id();
+
+    void set_trace_id(std::string trace_id) { trace_id_ = std::move(trace_id); }
+    const std::string& trace_id() const noexcept { return trace_id_; }
+
+    void set_request_header(std::string key, std::string value) {
+        request_headers_[std::move(key)] = std::move(value);
+    }
+    std::optional<std::string> get_request_header(const std::string& key) const;
+    const HeaderMap& request_headers() const noexcept { return request_headers_; }
+    void clear_request_headers() { request_headers_.clear(); }
+
+    void set_response_header(std::string key, std::string value) {
+        response_headers_[std::move(key)] = std::move(value);
+    }
+    std::optional<std::string> get_response_header(const std::string& key) const;
+    const HeaderMap& response_headers() const noexcept { return response_headers_; }
+    void clear_response_headers() { response_headers_.clear(); }
 
     // Telemetry & extended status populated by NanoRpcChannel / RpcServer
     void set_error(ErrorCode code, std::string reason);
@@ -67,6 +93,10 @@ private:
     uint64_t request_id_{0};
     uint32_t attempts_used_{0};
     uint64_t latency_us_{0};
+
+    std::string trace_id_;
+    HeaderMap request_headers_;
+    HeaderMap response_headers_;
 };
 
 }  // namespace nanorpc::rpc

@@ -194,6 +194,24 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
         ctx->max_retries = ctrl->max_retries();
         ctx->backoff_ms = ctrl->retry_backoff_ms();
         ctx->idempotent = ctrl->idempotent();
+        ctrl->clear_response_headers();
+        if (!ctrl->trace_id().empty()) {
+            ctx->trace_id = ctrl->trace_id();
+        } else {
+            const std::string_view inherited = log::current_trace_id();
+            if (!inherited.empty()) {
+                ctx->trace_id.assign(inherited.data(), inherited.size());
+                ctrl->set_trace_id(ctx->trace_id);
+            }
+        }
+        if (!ctrl->request_headers().empty()) {
+            ctx->request_headers = ctrl->request_headers();
+        }
+    } else {
+        const std::string_view inherited = log::current_trace_id();
+        if (!inherited.empty()) {
+            ctx->trace_id.assign(inherited.data(), inherited.size());
+        }
     }
     ctx->timer_loop = pool_->timer_loop(req_id);
 
@@ -245,6 +263,15 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx) {
             meta.set_attempt(cur_attempt);
             meta.set_idempotent(ctx->idempotent);
             meta.set_client_id(client_id_);
+            if (!ctx->trace_id.empty()) {
+                meta.set_trace_id(ctx->trace_id);
+            }
+            if (!ctx->request_headers.empty()) {
+                auto* hdrs = meta.mutable_headers();
+                for (const auto& kv : ctx->request_headers) {
+                    (*hdrs)[kv.first] = kv.second;
+                }
+            }
 
             wire = FrameCodec::encode(
                 ctx->req_id, meta, ctx->req_body, pool_->options().enable_crc);
@@ -345,6 +372,14 @@ void NanoRpcChannel::on_inbound_frame(DecodedFrame&& frame) {
     if (ctx->ctrl) {
         ctx->ctrl->set_attempts_used(attempts);
         ctx->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
+        if (!frame.meta.trace_id().empty() && ctx->ctrl->trace_id().empty()) {
+            ctx->ctrl->set_trace_id(frame.meta.trace_id());
+        }
+        if (frame.meta.headers_size() > 0) {
+            for (const auto& kv : frame.meta.headers()) {
+                ctx->ctrl->set_response_header(kv.first, kv.second);
+            }
+        }
     }
 
     if (frame.meta.error_code() != ERR_OK) {

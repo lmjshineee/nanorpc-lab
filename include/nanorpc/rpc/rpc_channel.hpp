@@ -51,6 +51,8 @@ private:
         std::string service_name;
         std::string method_name;
         std::string req_body;
+        std::string trace_id;
+        NanoRpcController::HeaderMap request_headers;
 
         google::protobuf::Message* response{nullptr};
         NanoRpcController* ctrl{nullptr};

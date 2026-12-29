@@ -8,6 +8,7 @@
 #include <queue>
 #include <utility>
 
+#include "nanorpc/log/async_logger.hpp"
 #include "nanorpc/rpc/rpc_channel.hpp"
 
 namespace nanorpc::rpc {
@@ -88,6 +89,8 @@ struct BalancedRpcChannel::BalancedCall {
     uint32_t max_retries{0};
     uint32_t backoff_ms{30};
     bool idempotent{true};
+    std::string trace_id;
+    NanoRpcController::HeaderMap request_headers;
 
     std::chrono::steady_clock::time_point start_tp;
 
@@ -96,6 +99,8 @@ struct BalancedRpcChannel::BalancedCall {
     uint64_t first_req_id{0};
     std::string last_endpoint;
     std::vector<std::string> failed_endpoints;
+    std::string response_trace_id;
+    NanoRpcController::HeaderMap response_headers;
     bool completed{false};
 
     std::mutex wait_mtx;
@@ -453,6 +458,14 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
     attempt->ctrl->set_max_retries(0);
     attempt->ctrl->set_retry_backoff_ms(call->backoff_ms);
     attempt->ctrl->set_idempotent(call->idempotent);
+    if (!call->trace_id.empty()) {
+        attempt->ctrl->set_trace_id(call->trace_id);
+    }
+    if (!call->request_headers.empty()) {
+        for (const auto& kv : call->request_headers) {
+            attempt->ctrl->set_request_header(kv.first, kv.second);
+        }
+    }
     attempt->start_tp = std::chrono::steady_clock::now();
 
     lb_->report_start(ep_state->id);
@@ -534,6 +547,8 @@ void BalancedRpcChannel::on_attempt_done(const std::shared_ptr<BalancedCall>& ca
         call->attempts += 1;
         attempts_now = call->attempts;
         call->last_endpoint = ep_id;
+        call->response_trace_id = attempt->ctrl->trace_id();
+        call->response_headers = attempt->ctrl->response_headers();
         if (!ok) {
             if (std::find(call->failed_endpoints.begin(),
                           call->failed_endpoints.end(),
@@ -614,6 +629,8 @@ void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call
                                        const std::string& text) {
     uint32_t attempts = 0;
     uint64_t first_req_id = 0;
+    std::string response_trace_id;
+    NanoRpcController::HeaderMap response_headers;
     {
         std::lock_guard<std::mutex> lock(call->mtx);
         if (call->completed) {
@@ -622,6 +639,8 @@ void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call
         call->completed = true;
         attempts = call->attempts;
         first_req_id = call->first_req_id;
+        response_trace_id = std::move(call->response_trace_id);
+        response_headers = std::move(call->response_headers);
     }
 
     const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -631,6 +650,14 @@ void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call
         call->ctrl->set_attempts_used(attempts);
         call->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
         call->ctrl->set_request_id(first_req_id);
+        if (!response_trace_id.empty() && call->ctrl->trace_id().empty()) {
+            call->ctrl->set_trace_id(std::move(response_trace_id));
+        }
+        if (!response_headers.empty()) {
+            for (auto& kv : response_headers) {
+                call->ctrl->set_response_header(kv.first, std::move(kv.second));
+            }
+        }
         call->ctrl->set_error(code, text);
     } else if (call->raw_ctrl && code != ERR_OK) {
         call->raw_ctrl->SetFailed(text);
@@ -673,6 +700,24 @@ void BalancedRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* me
         call->max_retries = nano_ctrl->max_retries();
         call->backoff_ms = nano_ctrl->retry_backoff_ms();
         call->idempotent = nano_ctrl->idempotent();
+        nano_ctrl->clear_response_headers();
+        if (!nano_ctrl->trace_id().empty()) {
+            call->trace_id = nano_ctrl->trace_id();
+        } else {
+            const std::string_view inherited = log::current_trace_id();
+            if (!inherited.empty()) {
+                call->trace_id.assign(inherited.data(), inherited.size());
+                nano_ctrl->set_trace_id(call->trace_id);
+            }
+        }
+        if (!nano_ctrl->request_headers().empty()) {
+            call->request_headers = nano_ctrl->request_headers();
+        }
+    } else {
+        const std::string_view inherited = log::current_trace_id();
+        if (!inherited.empty()) {
+            call->trace_id.assign(inherited.data(), inherited.size());
+        }
     }
 
     dispatch_attempt(call);
