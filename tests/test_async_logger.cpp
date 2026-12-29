@@ -140,11 +140,66 @@ void test_sync_vs_async_throughput() {
     std::cout << std::setprecision(6);
 }
 
+void test_scoped_trace_id_logging() {
+    constexpr const char* kTraceLog = "/tmp/nanorpc_test_trace_log.log";
+    std::remove(kTraceLog);
+
+    assert(nanorpc::log::current_trace_id().empty());
+
+    AsyncLogger logger(kTraceLog, std::chrono::milliseconds(50));
+    logger.start();
+    logger.logf(LogLevel::kInfo, __FILE__, __LINE__, "plain-before");
+
+    {
+        const std::string outer = "trace-outer-111";
+        nanorpc::log::ScopedTraceId g1(outer);
+        assert(nanorpc::log::current_trace_id() == outer);
+        logger.logf(LogLevel::kInfo, __FILE__, __LINE__, "outer-msg");
+
+        {
+            const std::string inner = "trace-inner-222";
+            nanorpc::log::ScopedTraceId g2(inner);
+            assert(nanorpc::log::current_trace_id() == inner);
+            logger.logf(LogLevel::kInfo, __FILE__, __LINE__, "inner-msg");
+        }
+
+        assert(nanorpc::log::current_trace_id() == outer);
+        logger.logf(LogLevel::kInfo, __FILE__, __LINE__, "outer-restored");
+    }
+
+    assert(nanorpc::log::current_trace_id().empty());
+    logger.logf(LogLevel::kInfo, __FILE__, __LINE__, "plain-after");
+    logger.stop();
+
+    std::ifstream ifs(kTraceLog);
+    assert(ifs.is_open());
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        lines.push_back(line);
+    }
+    assert(lines.size() == 5);
+    assert(lines[0].find("[trace:") == std::string::npos &&
+           lines[0].find("plain-before") != std::string::npos);
+    assert(lines[1].find("[trace:trace-outer-111]") != std::string::npos &&
+           lines[1].find("outer-msg") != std::string::npos);
+    assert(lines[2].find("[trace:trace-inner-222]") != std::string::npos &&
+           lines[2].find("inner-msg") != std::string::npos);
+    assert(lines[3].find("[trace:trace-outer-111]") != std::string::npos &&
+           lines[3].find("outer-restored") != std::string::npos);
+    assert(lines[4].find("[trace:") == std::string::npos &&
+           lines[4].find("plain-after") != std::string::npos);
+
+    std::remove(kTraceLog);
+    std::cout << "[PASS] ScopedTraceId nested save/restore and AsyncLogger trace tagging\n";
+}
+
 }  // namespace
 
 int main() {
     test_concurrency_correctness();
     test_sync_vs_async_throughput();
+    test_scoped_trace_id_logging();
 
     std::remove(kCorrectnessLog);
     std::remove(kSyncBenchLog);

@@ -10,10 +10,34 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace nanorpc::log {
+
+// Returns the active thread-local trace ID (empty when no ScopedTraceId is active).
+std::string_view current_trace_id() noexcept;
+
+// Zero-allocation RAII guard binding a trace ID to the current thread for the
+// duration of its scope. Nested guards save and restore the enclosing trace ID.
+// Callers must ensure the backing string outlives this guard.
+class ScopedTraceId {
+public:
+    explicit ScopedTraceId(std::string_view trace_id) noexcept;
+    explicit ScopedTraceId(const std::string& trace_id) noexcept
+        : ScopedTraceId(std::string_view(trace_id)) {}
+    ScopedTraceId(std::string&&) = delete;
+    ~ScopedTraceId() noexcept;
+
+    ScopedTraceId(const ScopedTraceId&) = delete;
+    ScopedTraceId& operator=(const ScopedTraceId&) = delete;
+    ScopedTraceId(ScopedTraceId&&) = delete;
+    ScopedTraceId& operator=(ScopedTraceId&&) = delete;
+
+private:
+    std::string_view prev_;
+};
 
 enum class LogLevel : uint8_t {
     kDebug = 0,

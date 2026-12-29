@@ -36,15 +36,15 @@ Server: Main Reactor (accept) ──► Sub-Reactors (epoll / kqueue, 64KB readv
   - `thread_pool.hpp`：`140` 行（严格 ≤200 行），含 `ScopedThread` RAII、`submit`/`future`、零分配 `post` 快路径、批量入/出队与幂等优雅停机
   - `work_stealing_pool.hpp`：每 worker 缓存行对齐独立双端队列线程池（本地自适应 LIFO 批量弹出、`approx_size` + `try_to_lock` 非阻塞 FIFO 窃取、`max_queue_size` 背压与 `try_post_batch` 分块批量提交），已作为可选执行器接入 `RpcServer`，配套微基准 `bench/thread_pool_bench.cpp`
 - **`include/nanorpc/log/` & `src/log/`（阶段 3：双缓冲异步日志）**
-  - `async_logger.{hpp,cpp}`：仿 `muduo` 4MB 定长缓冲块双缓冲/多缓冲交换，前端栈格式化零堆分配，后端批量刷盘与超载丢弃保护
+  - `async_logger.{hpp,cpp}`：仿 `muduo` 4MB 定长缓冲块双缓冲/多缓冲交换，前端栈格式化零堆分配，后端批量刷盘与超载丢弃保护；提供零分配 RAII `ScopedTraceId` 线程局部上下文守卫，自动为同请求日志打上 `[trace:<id>]` 标签
 - **`include/nanorpc/net/` & `src/net/`（阶段 4：主从多 Reactor 网络底座）**
   - Linux `EPollPoller`（`epoll` + `eventfd`）与 macOS/BSD `KQueuePoller`（`kqueue` + `pipe`）
   - `EventLoop`：唤醒合并（Wakeup Coalescing）+ 输出聚合延迟批量刷新（Deferred Batch Flush，64KB 阈值立即刷盘，`shutdown_in_loop` 先排空再 `SHUT_WR`）；`wakeup_mtx_` 串行化跨线程关闭与唤醒
   - `SocketAddress`：统一支持 IPv4、IPv6（`::1`/`[::1]`/`::`）、DNS 主机名（`getaddrinfo` 多地址回退）与 Unix Domain Socket（`unix:///path/to.sock`，安全 `lstat` 清理与停机自动 `unlink`）
   - `Buffer`（64KB 栈 `extrabuf` `readv` 聚散读）、`Channel`（`weak_ptr tie` 生命周期防护）、`TimerQueue`（零系统调用最小堆定时器）、`TcpServer` / `TcpClient`
 - **`proto/`、`include/nanorpc/rpc/` & `src/rpc/`（阶段 5：Protobuf RPC 与可靠性治理）**
-  - 24B 定长二进制帧（`Magic` + `Version` + `Flags` + `RequestId(8B)` + `MetaLen` + `BodyLen` + `CRC32`）+ `RpcMeta` + Protobuf 载荷
-  - 单连接 `RequestId` 全双工异步多路复用（16 分片 In-flight 表）、长连接池 `ConnPool`（自动重连 + Ping/Pong 心跳）、指数退避超时重传
+  - 24B 定长二进制帧（`Magic` + `Version` + `Flags` + `RequestId(8B)` + `MetaLen` + `BodyLen` + `CRC32`）+ `RpcMeta`（含 `trace_id` 与请求/响应自定义 `headers`，未设置时 proto3 零字节开销）+ Protobuf 载荷
+  - 单连接 `RequestId` 全双工异步多路复用（16 分片 In-flight 表）、长连接池 `ConnPool`（自动重连 + Ping/Pong 心跳）、指数退避超时重传；支持全链路 `trace_id` 跨跳自动继承与 `headers` 透传（覆盖重试、幂等缓存回放与跨节点 failover）
   - `RpcServer`：4KB 栈缓冲 `google::protobuf::Arena` 消除每请求堆分配；支持通过 `RpcServerOptions::worker_pool_type` 在 `ThreadPool` 与 `WorkStealingPool` 间切换；内置 opt-in **令牌桶限流**（`rate_limiter.hpp`，`ERR_RATE_LIMITED`）与 **16 分片 LRU+TTL 幂等缓存**（`idempotency_cache.hpp`，按 `(client_id, req_id)` 隔离）
   - 客户端集群治理：`load_balancer.hpp`（`RoundRobin` / `SmoothWeightedRoundRobin` / `P2C`）与 `BalancedRpcChannel`（连续失败被动摘除、冷却恢复、跨节点 failover、动态 `update_endpoints`）
 - **`bench/`（阶段 6：全链路压测与瓶颈剖析）**

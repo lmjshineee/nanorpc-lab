@@ -158,12 +158,15 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
 
 void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFrame&& frame) {
     handled_requests_.fetch_add(1, std::memory_order_relaxed);
+    const std::string& inbound_trace_id = frame.meta.trace_id();
+    log::ScopedTraceId trace_guard(inbound_trace_id);
 
     // Rate limiting runs before any service execution or cache lookup so retry
     // storms cannot bypass admission control.
     if (rate_limiter_ && !rate_limiter_->try_acquire()) {
         rate_limited_requests_.fetch_add(1, std::memory_order_relaxed);
-        send_error_response(conn, frame.request_id, ERR_RATE_LIMITED, "Rate limit exceeded");
+        send_error_response(conn, frame.request_id, ERR_RATE_LIMITED, "Rate limit exceeded",
+                            inbound_trace_id);
         return;
     }
 
@@ -179,7 +182,8 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
                 cached.service_name == frame.meta.service_name() &&
                 cached.method_name == frame.meta.method_name()) {
                 idempotency_cache_hits_.fetch_add(1, std::memory_order_relaxed);
-                send_cached_response(conn, frame.request_id, cached, frame.meta.attempt());
+                send_cached_response(conn, frame.request_id, cached, frame.meta.attempt(),
+                                     inbound_trace_id);
                 return;
             }
             // Hash collision: fall through and execute normally as a miss.
@@ -191,7 +195,7 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     if (svc_it == services_.end()) {
         send_error_response(
             conn, frame.request_id, ERR_SERVICE_NOT_FOUND,
-            "Service not found: " + frame.meta.service_name());
+            "Service not found: " + frame.meta.service_name(), inbound_trace_id);
         return;
     }
 
@@ -200,7 +204,7 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     if (method_it == svc_entry.methods.end()) {
         send_error_response(
             conn, frame.request_id, ERR_METHOD_NOT_FOUND,
-            "Method not found: " + frame.meta.method_name());
+            "Method not found: " + frame.meta.method_name(), inbound_trace_id);
         return;
     }
 
@@ -218,7 +222,8 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
 
     if (!req_msg->ParseFromString(frame.body)) {
         send_error_response(
-            conn, frame.request_id, ERR_BAD_REQUEST, "Failed to parse request Protobuf body");
+            conn, frame.request_id, ERR_BAD_REQUEST, "Failed to parse request Protobuf body",
+            inbound_trace_id);
         return;
     }
 
@@ -226,9 +231,21 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     ctrl.set_request_id(frame.request_id);
     ctrl.set_attempts_used(frame.meta.attempt());
     ctrl.set_idempotent(frame.meta.idempotent());
+    if (!inbound_trace_id.empty()) {
+        ctrl.set_trace_id(inbound_trace_id);
+    }
+    if (frame.meta.headers_size() > 0) {
+        for (const auto& kv : frame.meta.headers()) {
+            ctrl.set_request_header(kv.first, kv.second);
+        }
+    }
 
     NoopClosure done;
     svc_entry.service->CallMethod(method, &ctrl, req_msg, resp_msg, &done);
+
+    const std::string& resp_trace_id =
+        ctrl.trace_id().empty() ? inbound_trace_id : ctrl.trace_id();
+    const NanoRpcController::HeaderMap& resp_headers = ctrl.response_headers();
 
     const bool handler_failed = ctrl.Failed();
     ErrorCode result_code = ERR_OK;
@@ -240,7 +257,8 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
 
     std::string resp_body;
     if (!handler_failed && !resp_msg->SerializeToString(&resp_body)) {
-        send_error_response(conn, frame.request_id, ERR_INTERNAL, "Failed to serialize response");
+        send_error_response(conn, frame.request_id, ERR_INTERNAL, "Failed to serialize response",
+                            resp_trace_id);
         return;
     }
 
@@ -251,6 +269,8 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
         result.error_code = static_cast<int32_t>(result_code);
         result.error_text = result_text;
         result.payload = handler_failed ? std::string() : resp_body;
+        result.trace_id = resp_trace_id;
+        result.response_headers = resp_headers;
         result.client_id = frame.meta.client_id();
         result.raw_req_id = frame.request_id;
         result.service_name = frame.meta.service_name();
@@ -263,7 +283,8 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     }
 
     if (handler_failed) {
-        send_error_response(conn, frame.request_id, result_code, result_text);
+        send_error_response(conn, frame.request_id, result_code, result_text,
+                            resp_trace_id, resp_headers.empty() ? nullptr : &resp_headers);
         return;
     }
 
@@ -271,6 +292,15 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     resp_meta.set_msg_type(MSG_RESPONSE);
     resp_meta.set_error_code(ERR_OK);
     resp_meta.set_attempt(frame.meta.attempt());
+    if (!resp_trace_id.empty()) {
+        resp_meta.set_trace_id(resp_trace_id);
+    }
+    if (!resp_headers.empty()) {
+        auto* hdrs = resp_meta.mutable_headers();
+        for (const auto& kv : resp_headers) {
+            (*hdrs)[kv.first] = kv.second;
+        }
+    }
 
     conn->send(FrameCodec::encode(frame.request_id, resp_meta, resp_body, opts_.enable_crc));
 }
@@ -278,23 +308,45 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
 void RpcServer::send_error_response(const net::TcpConnectionPtr& conn,
                                     uint64_t req_id,
                                     ErrorCode code,
-                                    const std::string& msg) {
+                                    const std::string& msg,
+                                    const std::string& trace_id,
+                                    const NanoRpcController::HeaderMap* headers) {
     RpcMeta resp_meta;
     resp_meta.set_msg_type(MSG_RESPONSE);
     resp_meta.set_error_code(code);
     resp_meta.set_error_text(msg);
+    if (!trace_id.empty()) {
+        resp_meta.set_trace_id(trace_id);
+    }
+    if (headers && !headers->empty()) {
+        auto* hdrs = resp_meta.mutable_headers();
+        for (const auto& kv : *headers) {
+            (*hdrs)[kv.first] = kv.second;
+        }
+    }
     conn->send(FrameCodec::encode(req_id, resp_meta, "", opts_.enable_crc));
 }
 
 void RpcServer::send_cached_response(const net::TcpConnectionPtr& conn,
                                      uint64_t req_id,
                                      const CachedRpcResult& cached,
-                                     uint32_t attempt) {
+                                     uint32_t attempt,
+                                     const std::string& fallback_trace_id) {
     RpcMeta resp_meta;
     resp_meta.set_msg_type(MSG_RESPONSE);
     resp_meta.set_error_code(static_cast<ErrorCode>(cached.error_code));
     resp_meta.set_error_text(cached.error_text);
     resp_meta.set_attempt(attempt);
+    const std::string& tid = cached.trace_id.empty() ? fallback_trace_id : cached.trace_id;
+    if (!tid.empty()) {
+        resp_meta.set_trace_id(tid);
+    }
+    if (!cached.response_headers.empty()) {
+        auto* hdrs = resp_meta.mutable_headers();
+        for (const auto& kv : cached.response_headers) {
+            (*hdrs)[kv.first] = kv.second;
+        }
+    }
     if (cached.error_code == static_cast<int32_t>(ERR_OK)) {
         conn->send(FrameCodec::encode(req_id, resp_meta, cached.payload, opts_.enable_crc));
     } else {

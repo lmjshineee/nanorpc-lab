@@ -18,6 +18,8 @@ struct CachedRpcResult {
     int32_t error_code{0};
     std::string error_text;
     std::string payload;
+    std::string trace_id;
+    std::unordered_map<std::string, std::string> response_headers;
     // Verification metadata guarded against accidental hash collisions across
     // clients, request ids, services, or methods.
     uint64_t client_id{0};

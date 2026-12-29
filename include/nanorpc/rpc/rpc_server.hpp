@@ -17,6 +17,7 @@
 #include "nanorpc/rpc/frame_codec.hpp"
 #include "nanorpc/rpc/idempotency_cache.hpp"
 #include "nanorpc/rpc/rate_limiter.hpp"
+#include "nanorpc/rpc/rpc_controller.hpp"
 
 namespace nanorpc::rpc {
 
@@ -87,11 +88,14 @@ private:
     void send_error_response(const net::TcpConnectionPtr& conn,
                              uint64_t req_id,
                              ErrorCode code,
-                             const std::string& msg);
+                             const std::string& msg,
+                             const std::string& trace_id = "",
+                             const NanoRpcController::HeaderMap* headers = nullptr);
     void send_cached_response(const net::TcpConnectionPtr& conn,
                               uint64_t req_id,
                               const CachedRpcResult& cached,
-                              uint32_t attempt);
+                              uint32_t attempt,
+                              const std::string& fallback_trace_id);
 
     RpcServerOptions opts_;
     net::TcpServer tcp_server_;

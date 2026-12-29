@@ -3,6 +3,8 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "kv_service.pb.h"
+#include "nanorpc/log/async_logger.hpp"
 #include "nanorpc/net/buffer.hpp"
 #include "nanorpc/net/event_loop.hpp"
 #include "nanorpc/rpc/conn_pool.hpp"
@@ -572,6 +575,230 @@ void test_rpc_over_uds_ipv6_and_dns() {
     std::cout << "[PASS] End-to-end RPC over UDS (AF_UNIX), IPv6 ([::1]), and DNS (localhost)\n";
 }
 
+class TraceAwareKvService final : public nanorpc::example::KvService {
+public:
+    explicit TraceAwareKvService(std::string node_name, KvService_Stub* downstream = nullptr)
+        : node_name_(std::move(node_name)), downstream_(downstream) {}
+
+    void Echo(google::protobuf::RpcController* controller,
+              const EchoRequest* request,
+              EchoResponse* response,
+              google::protobuf::Closure* done) override {
+        auto* nano_ctrl = dynamic_cast<NanoRpcController*>(controller);
+        assert(nano_ctrl != nullptr);
+
+        // Thread-local logger trace context must match inbound trace_id.
+        assert(nanorpc::log::current_trace_id() == nano_ctrl->trace_id());
+        LOG_INFO("node=%s handling payload=%s",
+                 node_name_.c_str(), request->payload().c_str());
+
+        if (request->fail_until_attempt() > 0 &&
+            nano_ctrl->attempts_used() < request->fail_until_attempt()) {
+            nano_ctrl->set_drop_response_for_test(true);
+            return;
+        }
+
+        if (request->payload() == "force_error") {
+            nano_ctrl->set_response_header("x-error-node", node_name_);
+            nano_ctrl->set_error(nanorpc::rpc::ERR_BAD_REQUEST, "rejected by policy");
+            if (done) {
+                done->Run();
+            }
+            return;
+        }
+
+        std::string tenant = nano_ctrl->get_request_header("x-tenant").value_or("none");
+        nano_ctrl->set_response_header("x-handled-by", node_name_);
+        nano_ctrl->set_response_header("x-seen-tenant", tenant);
+
+        if (downstream_ && request->payload() == "hop") {
+            // Do NOT set trace_id manually on downstream_ctrl: it must inherit
+            // automatically from ScopedTraceId bound on this worker thread!
+            EchoRequest sub_req;
+            sub_req.set_payload("leaf");
+            EchoResponse sub_resp;
+            NanoRpcController sub_ctrl;
+            sub_ctrl.set_timeout_ms(2000);
+            sub_ctrl.set_request_header("x-tenant", tenant + "->forwarded");
+            downstream_->Echo(&sub_ctrl, &sub_req, &sub_resp, nullptr);
+            assert(!sub_ctrl.Failed());
+            assert(sub_ctrl.trace_id() == nano_ctrl->trace_id());
+            nano_ctrl->set_response_header(
+                "x-downstream-node",
+                sub_ctrl.get_response_header("x-handled-by").value_or(""));
+            nano_ctrl->set_response_header(
+                "x-downstream-tenant",
+                sub_ctrl.get_response_header("x-seen-tenant").value_or(""));
+            response->set_payload(sub_resp.payload());
+        } else {
+            response->set_payload(node_name_ + ":" + request->payload());
+        }
+
+        response->set_server_attempt_seen(nano_ctrl->attempts_used());
+        if (done) {
+            done->Run();
+        }
+    }
+
+private:
+    std::string node_name_;
+    KvService_Stub* downstream_{nullptr};
+};
+
+void test_trace_and_headers_propagation() {
+    // 1. W3C 32-hex trace_id generation + Reset() cleanup.
+    const std::string tid1 = NanoRpcController::generate_trace_id();
+    const std::string tid2 = NanoRpcController::generate_trace_id();
+    assert(tid1.size() == 32 && tid2.size() == 32 && tid1 != tid2);
+    for (char c : tid1) {
+        assert((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+    }
+    {
+        NanoRpcController tmp;
+        tmp.set_trace_id(tid1);
+        tmp.set_request_header("k", "v");
+        tmp.set_response_header("rk", "rv");
+        tmp.Reset();
+        assert(tmp.trace_id().empty());
+        assert(tmp.request_headers().empty());
+        assert(tmp.response_headers().empty());
+    }
+
+    const std::string log_path =
+        "/tmp/nanorpc_trace_e2e_" + std::to_string(::getpid()) + ".log";
+    std::remove(log_path.c_str());
+
+    auto& logger = nanorpc::log::AsyncLogger::instance();
+    logger.set_level(nanorpc::log::LogLevel::kInfo);
+    logger.set_console_echo(false);
+    logger.start(log_path);
+
+    std::promise<EventLoop*> base_ready;
+    auto base_ready_fut = base_ready.get_future();
+    std::thread base_thread([&base_ready] {
+        EventLoop loop;
+        base_ready.set_value(&loop);
+        loop.loop();
+    });
+    EventLoop* base_loop = base_ready_fut.get();
+
+    // Downstream Server B
+    RpcServerOptions opts_b;
+    opts_b.listen_ip = "127.0.0.1";
+    opts_b.listen_port = 0;
+    opts_b.io_threads = 1;
+    opts_b.worker_threads = 2;
+    TraceAwareKvService svc_b("node-B");
+    RpcServer srv_b(base_loop, opts_b);
+    srv_b.register_service(&svc_b);
+    srv_b.start();
+
+    ConnPoolOptions pool_opts;
+    pool_opts.pool_size = 2;
+    pool_opts.io_threads = 1;
+    pool_opts.connect_timeout_ms = 1000;
+    pool_opts.heartbeat_interval_ms = 5000;
+
+    NanoRpcChannel ch_to_b("127.0.0.1", srv_b.port(), pool_opts);
+    KvService_Stub stub_b(&ch_to_b);
+
+    // Upstream Server A calling Server B
+    RpcServerOptions opts_a = opts_b;
+    TraceAwareKvService svc_a("node-A", &stub_b);
+    RpcServer srv_a(base_loop, opts_a);
+    srv_a.register_service(&svc_a);
+    srv_a.start();
+
+    NanoRpcChannel ch_to_a("127.0.0.1", srv_a.port(), pool_opts);
+    KvService_Stub stub_a(&ch_to_a);
+
+    // 2. Two-hop trace propagation + request/response headers.
+    {
+        EchoRequest req;
+        req.set_payload("hop");
+        EchoResponse resp;
+        NanoRpcController ctrl;
+        ctrl.set_timeout_ms(2000);
+        ctrl.set_trace_id(tid1);
+        ctrl.set_request_header("x-tenant", "acme");
+
+        stub_a.Echo(&ctrl, &req, &resp, nullptr);
+        assert(!ctrl.Failed());
+        assert(resp.payload() == "node-B:leaf");
+        assert(ctrl.trace_id() == tid1);
+        assert(ctrl.get_response_header("x-handled-by") == "node-A");
+        assert(ctrl.get_response_header("x-seen-tenant") == "acme");
+        assert(ctrl.get_response_header("x-downstream-node") == "node-B");
+        assert(ctrl.get_response_header("x-downstream-tenant") == "acme->forwarded");
+    }
+
+    // 3. Error responses still carry response headers and trace_id.
+    {
+        EchoRequest req;
+        req.set_payload("force_error");
+        EchoResponse resp;
+        NanoRpcController ctrl;
+        ctrl.set_timeout_ms(2000);
+        ctrl.set_trace_id(tid2);
+        stub_a.Echo(&ctrl, &req, &resp, nullptr);
+        assert(ctrl.Failed());
+        assert(ctrl.error_code() == nanorpc::rpc::ERR_BAD_REQUEST);
+        assert(ctrl.trace_id() == tid2);
+        assert(ctrl.get_response_header("x-error-node") == "node-A");
+    }
+
+    // 4. Automatic retries preserve trace_id and request headers across attempts.
+    {
+        EchoRequest req;
+        req.set_payload("retry_meta");
+        req.set_fail_until_attempt(2);
+        EchoResponse resp;
+        NanoRpcController ctrl;
+        ctrl.set_timeout_ms(60);
+        ctrl.set_max_retries(2);
+        ctrl.set_retry_backoff_ms(10);
+        ctrl.set_idempotent(true);
+        ctrl.set_trace_id(tid2);
+        ctrl.set_request_header("x-tenant", "retry-corp");
+
+        stub_a.Echo(&ctrl, &req, &resp, nullptr);
+        assert(!ctrl.Failed());
+        assert(resp.server_attempt_seen() == 2);
+        assert(ctrl.get_response_header("x-seen-tenant") == "retry-corp");
+    }
+
+    ch_to_a.shutdown();
+    srv_a.stop();
+    ch_to_b.shutdown();
+    srv_b.stop();
+    base_loop->quit();
+    base_thread.join();
+
+    logger.flush_sync();
+    logger.stop();
+
+    // Verify AsyncLogger recorded both node-A and node-B log lines with [trace:<tid1>].
+    std::ifstream ifs(log_path);
+    assert(ifs.is_open());
+    bool saw_node_a_trace = false;
+    bool saw_node_b_trace = false;
+    std::string line;
+    const std::string tag1 = "[trace:" + tid1 + "]";
+    while (std::getline(ifs, line)) {
+        if (line.find(tag1) != std::string::npos && line.find("node=node-A") != std::string::npos) {
+            saw_node_a_trace = true;
+        }
+        if (line.find(tag1) != std::string::npos && line.find("node=node-B") != std::string::npos) {
+            saw_node_b_trace = true;
+        }
+    }
+    assert(saw_node_a_trace);
+    assert(saw_node_b_trace);
+    std::remove(log_path.c_str());
+
+    std::cout << "[PASS] trace_id & headers propagation (2-hop auto-inherit, AsyncLogger, errors, retries)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -623,6 +850,7 @@ int main() {
 
     test_work_stealing_rpc_server();
     test_rpc_over_uds_ipv6_and_dns();
+    test_trace_and_headers_propagation();
 
     std::cout << "All rpc_framework tests passed.\n";
     return 0;
