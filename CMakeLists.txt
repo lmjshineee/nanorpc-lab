@@ -129,6 +129,7 @@ set(NANORPC_CORE_SOURCES
     src/rpc/frame_codec.cpp
     src/rpc/conn_pool.cpp
     src/rpc/circuit_breaker.cpp
+    src/rpc/metrics.cpp
     src/rpc/rpc_context.cpp
     src/rpc/rpc_controller.cpp
     src/rpc/rpc_channel.cpp
@@ -238,6 +239,7 @@ if(NANORPC_BUILD_TESTS)
     nanorpc_add_test(test_rpc_e2e_reliability tests/test_rpc_e2e_reliability.cpp nanorpc_kv_proto)
     nanorpc_add_test(test_rpc_interceptors_deadline tests/test_rpc_interceptors_deadline.cpp nanorpc_kv_proto)
     nanorpc_add_test(test_circuit_breaker_hedging tests/test_circuit_breaker_hedging.cpp nanorpc_kv_proto)
+    nanorpc_add_test(test_metrics_graceful_shutdown tests/test_metrics_graceful_shutdown.cpp nanorpc_kv_proto)
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bench_parser.cpp" AND
        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/bench_parser.cpp")
