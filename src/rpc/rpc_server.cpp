@@ -107,7 +107,39 @@ void RpcServer::start() {
     tcp_server_.start();
 }
 
+void RpcServer::dec_in_flight(uint64_t delta) {
+    const uint64_t prev = in_flight_requests_.fetch_sub(delta, std::memory_order_seq_cst);
+    if (prev == delta && draining_.load(std::memory_order_seq_cst)) {
+        std::lock_guard<std::mutex> lock(drain_mtx_);
+        drain_cv_.notify_all();
+    }
+}
+
+bool RpcServer::graceful_stop(uint32_t drain_timeout_ms) {
+    draining_.store(true, std::memory_order_seq_cst);
+    tcp_server_.stop_accepting();
+
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(drain_timeout_ms);
+    bool drained = false;
+    {
+        std::unique_lock<std::mutex> lock(drain_mtx_);
+        drained = drain_cv_.wait_until(lock, deadline, [this] {
+            return in_flight_requests_.load(std::memory_order_seq_cst) == 0;
+        });
+    }
+    if (!drained && in_flight_requests_.load(std::memory_order_seq_cst) == 0) {
+        drained = true;
+    }
+
+    // Flush outbound response buffers on sub-reactors before closing connections.
+    tcp_server_.drain_io_loops();
+    stop();
+    return drained;
+}
+
 void RpcServer::stop() {
+    draining_.store(true, std::memory_order_release);
     tcp_server_.stop();
     if (worker_pool_) {
         worker_pool_->shutdown();
@@ -160,6 +192,13 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
             continue;
         }
 
+        if (draining_.load(std::memory_order_acquire)) {
+            rejected_during_drain_.fetch_add(1, std::memory_order_relaxed);
+            send_error_response(conn, frame.request_id, ERR_INTERNAL, "Server shutting down",
+                                frame.meta.trace_id());
+            continue;
+        }
+
         if (use_workers) {
             const uint64_t rid = frame.request_id;
             std::string tid = frame.meta.trace_id();
@@ -169,9 +208,25 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
             auto shared_frame = std::make_shared<DecodedFrame>(std::move(frame));
             batch_req_meta.push_back(QueuedRequestMeta{rid, std::move(tid)});
             batch_tasks.emplace_back([this, conn, shared_frame, received_at] {
+                struct InFlightGuard {
+                    RpcServer* self;
+                    ~InFlightGuard() { self->dec_in_flight(1); }
+                } guard{this};
                 execute_rpc_request(conn, std::move(*shared_frame), received_at);
             });
         } else {
+            in_flight_requests_.fetch_add(1, std::memory_order_seq_cst);
+            if (draining_.load(std::memory_order_seq_cst)) {
+                dec_in_flight(1);
+                rejected_during_drain_.fetch_add(1, std::memory_order_relaxed);
+                send_error_response(conn, frame.request_id, ERR_INTERNAL, "Server shutting down",
+                                    frame.meta.trace_id());
+                continue;
+            }
+            struct InFlightGuard {
+                RpcServer* self;
+                ~InFlightGuard() { self->dec_in_flight(1); }
+            } guard{this};
             const Deadline received_at = (frame.meta.timeout_ms() > 0)
                                              ? std::chrono::steady_clock::now()
                                              : Deadline{};
@@ -180,12 +235,26 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
     }
 
     if (use_workers && !batch_tasks.empty()) {
-        const std::size_t accepted = work_stealing_pool_
-                                         ? work_stealing_pool_->try_post_batch(batch_tasks)
-                                         : worker_pool_->try_post_batch(batch_tasks);
-        for (std::size_t i = accepted; i < batch_req_meta.size(); ++i) {
-            send_error_response(conn, batch_req_meta[i].req_id, ERR_INTERNAL, "Server overloaded",
-                                batch_req_meta[i].trace_id);
+        const std::size_t n = batch_tasks.size();
+        in_flight_requests_.fetch_add(n, std::memory_order_seq_cst);
+        if (draining_.load(std::memory_order_seq_cst)) {
+            dec_in_flight(n);
+            for (const auto& meta : batch_req_meta) {
+                rejected_during_drain_.fetch_add(1, std::memory_order_relaxed);
+                send_error_response(conn, meta.req_id, ERR_INTERNAL, "Server shutting down",
+                                    meta.trace_id);
+            }
+        } else {
+            const std::size_t accepted = work_stealing_pool_
+                                             ? work_stealing_pool_->try_post_batch(batch_tasks)
+                                             : worker_pool_->try_post_batch(batch_tasks);
+            if (accepted < n) {
+                dec_in_flight(n - accepted);
+            }
+            for (std::size_t i = accepted; i < batch_req_meta.size(); ++i) {
+                send_error_response(conn, batch_req_meta[i].req_id, ERR_INTERNAL,
+                                    "Server overloaded", batch_req_meta[i].trace_id);
+            }
         }
     }
 }

@@ -237,6 +237,84 @@ void TcpServer::start() {
     });
 }
 
+void TcpServer::stop_accepting() {
+    std::lock_guard<std::mutex> lock(accept_stop_mtx_);
+    if (accepting_stopped_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (started_.load(std::memory_order_acquire)) {
+        if (base_loop_->is_in_loop_thread()) {
+            if (accept_channel_) {
+                accept_channel_->disable_all();
+                accept_channel_->remove();
+            }
+        } else if (base_loop_->is_looping()) {
+            auto done = std::make_shared<std::promise<void>>();
+            auto fut = done->get_future();
+            auto alive = alive_;
+            base_loop_->run_in_loop([this, alive, done] {
+                if (alive->load(std::memory_order_acquire) && accept_channel_) {
+                    accept_channel_->disable_all();
+                    accept_channel_->remove();
+                }
+                done->set_value();
+            });
+            while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready &&
+                   base_loop_->is_looping()) {
+            }
+        }
+    }
+
+    if (listen_fd_ >= 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    if (!unix_path_.empty()) {
+        struct stat st{};
+        if (::lstat(unix_path_.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) &&
+            (!has_unix_stat_ || (st.st_dev == unix_dev_ && st.st_ino == unix_ino_))) {
+            ::unlink(unix_path_.c_str());
+        }
+        unix_path_.clear();
+        has_unix_stat_ = false;
+    }
+}
+
+void TcpServer::drain_io_loops() {
+    if (!started_.load(std::memory_order_acquire) || stopped_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::vector<EventLoop*> loops;
+    if (!sub_loops_.empty()) {
+        loops = sub_loops_;
+    } else if (base_loop_ && !base_loop_->is_in_loop_thread()) {
+        loops.push_back(base_loop_);
+    }
+
+    auto alive = alive_;
+    for (EventLoop* loop : loops) {
+        if (!loop || !loop->is_looping() || loop->is_in_loop_thread()) {
+            continue;
+        }
+        auto done = std::make_shared<std::promise<void>>();
+        auto fut = done->get_future();
+        loop->queue_in_loop([loop, alive, done] {
+            if (!alive->load(std::memory_order_acquire)) {
+                done->set_value();
+                return;
+            }
+            // Second hop executes strictly after EventLoop::do_pending_functors()
+            // completes flush_pending_conns() for all previously queued sends.
+            loop->queue_in_loop([done] { done->set_value(); });
+        });
+        while (fut.wait_for(std::chrono::milliseconds(5)) != std::future_status::ready &&
+               loop->is_looping()) {
+        }
+    }
+}
+
 void TcpServer::teardown_in_base_loop() {
     if (accept_channel_) {
         accept_channel_->disable_all();
@@ -256,6 +334,8 @@ void TcpServer::stop() {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+
+    stop_accepting();
 
     if (started_.load(std::memory_order_acquire)) {
         if (base_loop_->is_in_loop_thread()) {
@@ -296,22 +376,9 @@ void TcpServer::stop() {
         connections_.clear();
     }
 
-    if (listen_fd_ >= 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
     if (idle_fd_ >= 0) {
         ::close(idle_fd_);
         idle_fd_ = -1;
-    }
-    if (!unix_path_.empty()) {
-        struct stat st{};
-        if (::lstat(unix_path_.c_str(), &st) == 0 && S_ISSOCK(st.st_mode) &&
-            (!has_unix_stat_ || (st.st_dev == unix_dev_ && st.st_ino == unix_ino_))) {
-            ::unlink(unix_path_.c_str());
-        }
-        unix_path_.clear();
-        has_unix_stat_ = false;
     }
 }
 

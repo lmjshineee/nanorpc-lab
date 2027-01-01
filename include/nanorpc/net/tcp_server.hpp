@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <sys/types.h>
 #include <thread>
@@ -37,6 +38,11 @@ public:
     void set_write_complete_callback(WriteCompleteCallback cb) { write_complete_cb_ = std::move(cb); }
 
     void start();
+    // Stops accepting new connections and closes the listening socket while keeping
+    // established connections and I/O loops alive so in-flight RPCs can drain cleanly.
+    void stop_accepting();
+    // Waits until all active I/O loops finish flushing already-queued outbound writes.
+    void drain_io_loops();
     void stop();
 
     uint16_t port() const noexcept { return bound_port_; }
@@ -71,7 +77,9 @@ private:
     std::vector<std::thread> io_threads_;
 
     std::atomic<bool> started_{false};
+    std::atomic<bool> accepting_stopped_{false};
     std::atomic<bool> stopped_{false};
+    std::mutex accept_stop_mtx_;
     uint64_t next_conn_id_{1};
     std::unordered_map<std::string, TcpConnectionPtr> connections_;
 

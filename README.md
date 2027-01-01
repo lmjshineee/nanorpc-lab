@@ -7,7 +7,7 @@
 - **零额外重依赖**：核心静态库 `nanorpc::nanorpc` 仅依赖标准线程库与 Protobuf。
 - **跨平台事件驱动**：Linux 原生 `epoll` + `eventfd`，macOS/BSD 原生 `kqueue` + `pipe`。
 - **实测高性能**：经多轮 profiling 调优，64B 流水线小包达 **macOS TCP ~55 万 QPS / macOS UDS ~78 万 QPS / Linux `epoll` ~71 万 QPS**，4KB 大包吞吐达 **1,018 MB/s（~8.15 Gbps）**，开启异步日志性能保留 **99.1%**。
-- **高可用与严格验证**：内置令牌桶限流、16 分片 LRU+TTL 幂等去重、客户端/服务端洋葱拦截器链、跨跳 Deadline 透传与服务端排队超时短路、主动在途取消、三态滑动窗口熔断器、尾延迟对冲（Hedged / Backup Requests）与客户端 `RR`/`SWRR`/`P2C` 负载均衡；11 套单测与端到端可靠性测试全量通过 **Release + ASan/UBSan + TSan**。
+- **高可用与严格验证**：内置令牌桶限流、16 分片 LRU+TTL 幂等去重、客户端/服务端洋葱拦截器链、零依赖指标直方图与 Prometheus 导出、跨跳 Deadline 透传与服务端排队超时短路、优雅停机排空、主动在途取消、三态滑动窗口熔断器、尾延迟对冲（Hedged / Backup Requests）与客户端 `RR`/`SWRR`/`P2C` 负载均衡；12 套单测与端到端可靠性测试全量通过 **Release + ASan/UBSan + TSan**。
 
 ## 架构概览
 
@@ -45,8 +45,8 @@ Server: Main Reactor (accept) ──► Sub-Reactors (epoll / kqueue, 64KB readv
 - **`proto/`、`include/nanorpc/rpc/` & `src/rpc/`（阶段 5：Protobuf RPC 与可靠性治理）**
   - 24B 定长二进制帧（`Magic` + `Version` + `Flags` + `RequestId(8B)` + `MetaLen` + `BodyLen` + `CRC32`）+ `RpcMeta`（含 `trace_id`、自定义 `headers` 与相对超时预算 `timeout_ms`，未设置时 proto3 零字节开销；含 `ERR_DEADLINE_EXCEEDED = 9`）+ Protobuf 载荷
   - 单连接 `RequestId` 全双工异步多路复用（16 分片 In-flight 表）、长连接池 `ConnPool`（自动重连 + Ping/Pong 心跳）、指数退避超时重传；支持全链路 `trace_id`、`headers` 与 `ScopedDeadline`（`rpc_context.hpp`）跨跳自动继承与单调收紧，以及 `NanoRpcController::StartCancel()` / `NotifyOnCancel()` 主动在途取消（覆盖重传退避期即时唤醒）
-  - 拦截器扩展点（`interceptor.hpp`）：支持 `ServerInterceptor` 与同步/异步 `ClientInterceptor` 洋葱模型链（`add_interceptor`），可用于鉴权短路、指标打点、Header 注入与异常隔离，空链走原子快路径零额外开销
-  - `RpcServer`：4KB 栈缓冲 `google::protobuf::Arena` 消除每请求堆分配；支持通过 `RpcServerOptions::worker_pool_type` 在 `ThreadPool` 与 `WorkStealingPool` 间切换；内置入队时间戳 + 排队/执行后 **Deadline 超时短路**、opt-in **令牌桶限流**（`rate_limiter.hpp`，`ERR_RATE_LIMITED`）与 **16 分片 LRU+TTL 幂等缓存**（`idempotency_cache.hpp`，按 `(client_id, req_id)` 隔离，`ERR_DEADLINE_EXCEEDED`/`ERR_TIMEOUT` 不入缓存）
+  - 拦截器与可观测性（`interceptor.hpp` / `metrics.hpp`）：支持 `ServerInterceptor` 与同步/异步 `ClientInterceptor` 洋葱模型链（`add_interceptor`），可用于鉴权短路、指标打点、Header 注入与异常隔离，空链走原子快路径零额外开销；内置零依赖 `MetricsRegistry` + 22 桶无锁 `LatencyHistogram` + 开箱即用指标拦截器（`make_server_metrics_interceptor` / `make_client_metrics_interceptor`）与标准 Prometheus 文本导出
+  - `RpcServer`：4KB 栈缓冲 `google::protobuf::Arena` 消除每请求堆分配；支持通过 `RpcServerOptions::worker_pool_type` 在 `ThreadPool` 与 `WorkStealingPool` 间切换；支持 `graceful_stop(drain_timeout_ms)` 优雅停机排空（立即停接新连接/拒新请求、等待在途 RPC 完成、双跳屏障刷空 Sub-Reactor 延迟写缓冲后再关连接）；内置入队时间戳 + 排队/执行后 **Deadline 超时短路**、opt-in **令牌桶限流**（`rate_limiter.hpp`，`ERR_RATE_LIMITED`）与 **16 分片 LRU+TTL 幂等缓存**（`idempotency_cache.hpp`，按 `(client_id, req_id)` 隔离，`ERR_DEADLINE_EXCEEDED`/`ERR_TIMEOUT` 不入缓存）
   - 客户端集群治理：`load_balancer.hpp`（`RoundRobin` / `SmoothWeightedRoundRobin` / `P2C`）、`circuit_breaker.hpp`（三态 `Closed`/`Open`/`HalfOpen` 固定环分桶滑动窗口熔断器，支持错误率/慢调用率触发与代际防串扰的 `HalfOpen` 限流探测）与 `BalancedRpcChannel`（支持熔断/被动摘除、`ERR_DEADLINE_EXCEEDED`/`ERR_BAD_REQUEST` 不误熔断、跨节点 failover、动态 `update_endpoints`，以及 `NanoRpcController::set_backup_request_ms()` 尾延迟对冲请求 + 防放大令牌桶 + 胜出方主动取消慢路）
 - **`bench/`（阶段 6：全链路压测与瓶颈剖析）**
   - `rpc_bench.cpp`：同步 / 异步流水线、多连接、日志模式（`off` / `async` / `sync_sim`）压测，输出 QPS、带宽与 P50/P95/P99/P99.9 尾延迟
@@ -65,7 +65,7 @@ Server: Main Reactor (accept) ──► Sub-Reactors (epoll / kqueue, 64KB readv
 
 ## 快速构建与验证
 
-### 1. Release 编译与测试（11/11 套件）
+### 1. Release 编译与测试（12/12 套件）
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -73,7 +73,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-包含 11 项测试：`test_thread_pool`、`test_async_logger`、`test_reactor_net`、`test_rpc_framework`、`test_rpc_reliability`、`test_work_stealing_pool`、`test_load_balancer`、`test_rpc_e2e_reliability`、`test_rpc_interceptors_deadline`、`test_circuit_breaker_hedging`、`test_bench_parser`。
+包含 12 项测试：`test_thread_pool`、`test_async_logger`、`test_reactor_net`、`test_rpc_framework`、`test_rpc_reliability`、`test_work_stealing_pool`、`test_load_balancer`、`test_rpc_e2e_reliability`、`test_rpc_interceptors_deadline`、`test_circuit_breaker_hedging`、`test_metrics_graceful_shutdown`、`test_bench_parser`。
 
 运行阶段 1 底层实验：
 

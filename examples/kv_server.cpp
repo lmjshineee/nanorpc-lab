@@ -264,8 +264,8 @@ int main(int argc, char** argv) {
 
         base_loop.loop();
 
-        LOG_INFO("kv_server stopping");
-        server.stop();
+        LOG_INFO("kv_server draining in-flight requests and stopping");
+        server.graceful_stop(2000);
         cleanup_logger();
         return 0;
     } catch (const std::exception& e) {
