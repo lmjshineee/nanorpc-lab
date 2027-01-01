@@ -128,6 +128,7 @@ set(NANORPC_CORE_SOURCES
     src/net/tcp_client.cpp
     src/rpc/frame_codec.cpp
     src/rpc/conn_pool.cpp
+    src/rpc/rpc_context.cpp
     src/rpc/rpc_controller.cpp
     src/rpc/rpc_channel.cpp
     src/rpc/rpc_server.cpp
@@ -234,6 +235,7 @@ if(NANORPC_BUILD_TESTS)
     nanorpc_add_test(test_work_stealing_pool tests/test_work_stealing_pool.cpp)
     nanorpc_add_test(test_load_balancer tests/test_load_balancer.cpp)
     nanorpc_add_test(test_rpc_e2e_reliability tests/test_rpc_e2e_reliability.cpp nanorpc_kv_proto)
+    nanorpc_add_test(test_rpc_interceptors_deadline tests/test_rpc_interceptors_deadline.cpp nanorpc_kv_proto)
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bench_parser.cpp" AND
        EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/bench_parser.cpp")

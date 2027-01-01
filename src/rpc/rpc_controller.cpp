@@ -57,12 +57,96 @@ void NanoRpcController::Reset() {
     drop_response_for_test_ = false;
     error_code_ = ERR_OK;
     error_text_.clear();
+    deadline_.reset();
+    propagate_deadline_ = false;
     request_id_ = 0;
     attempts_used_ = 0;
     latency_us_ = 0;
     trace_id_.clear();
     request_headers_.clear();
     response_headers_.clear();
+    if (has_cancel_hooks_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(cancel_mtx_);
+        cancel_target_.reset();
+        cancel_callbacks_.clear();
+        has_cancel_hooks_.store(false, std::memory_order_release);
+    }
+}
+
+void NanoRpcController::StartCancel() {
+    std::shared_ptr<CancelTarget> target;
+    std::vector<google::protobuf::Closure*> callbacks;
+    {
+        std::lock_guard<std::mutex> lock(cancel_mtx_);
+        canceled_.store(true, std::memory_order_release);
+        if (has_cancel_hooks_.load(std::memory_order_acquire)) {
+            target = cancel_target_.lock();
+            cancel_target_.reset();
+            callbacks.swap(cancel_callbacks_);
+            has_cancel_hooks_.store(false, std::memory_order_release);
+        }
+    }
+    // Run user NotifyOnCancel callbacks before target->on_cancel() so callbacks
+    // complete before target->on_cancel() unblocks synchronous CallMethod() callers.
+    for (google::protobuf::Closure* cb : callbacks) {
+        if (cb) {
+            cb->Run();
+        }
+    }
+    if (target) {
+        target->on_cancel();
+    }
+}
+
+void NanoRpcController::NotifyOnCancel(google::protobuf::Closure* callback) {
+    if (!callback) {
+        return;
+    }
+    bool run_now = false;
+    {
+        std::lock_guard<std::mutex> lock(cancel_mtx_);
+        if (canceled_.load(std::memory_order_acquire)) {
+            run_now = true;
+        } else {
+            cancel_callbacks_.push_back(callback);
+            has_cancel_hooks_.store(true, std::memory_order_release);
+        }
+    }
+    if (run_now) {
+        callback->Run();
+    }
+}
+
+bool NanoRpcController::bind_cancel_target(std::weak_ptr<CancelTarget> target) {
+    std::lock_guard<std::mutex> lock(cancel_mtx_);
+    if (canceled_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    cancel_target_ = std::move(target);
+    has_cancel_hooks_.store(true, std::memory_order_release);
+    return true;
+}
+
+void NanoRpcController::clear_cancel_target() {
+    if (!has_cancel_hooks_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(cancel_mtx_);
+    cancel_target_.reset();
+    if (cancel_callbacks_.empty()) {
+        has_cancel_hooks_.store(false, std::memory_order_release);
+    }
+}
+
+std::optional<uint64_t> NanoRpcController::remaining_deadline_ms() const noexcept {
+    if (!deadline_.has_value()) {
+        return std::nullopt;
+    }
+    return remaining_ms_until(*deadline_);
+}
+
+bool NanoRpcController::is_deadline_exceeded() const noexcept {
+    return deadline_.has_value() && std::chrono::steady_clock::now() >= *deadline_;
 }
 
 void NanoRpcController::SetFailed(const std::string& reason) {

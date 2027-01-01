@@ -31,7 +31,8 @@ uint64_t make_idempotency_key(uint64_t client_id, uint64_t req_id) noexcept {
 
 bool is_non_cacheable_error(ErrorCode code) noexcept {
     return code == ERR_RATE_LIMITED || code == ERR_CRC_MISMATCH ||
-           code == ERR_BAD_REQUEST;
+           code == ERR_BAD_REQUEST || code == ERR_DEADLINE_EXCEEDED ||
+           code == ERR_TIMEOUT;
 }
 
 }  // namespace
@@ -82,6 +83,24 @@ void RpcServer::register_service(google::protobuf::Service* service) {
         entry.methods[std::string(m->name())] = m;
     }
     services_[std::string(desc->name())] = std::move(entry);
+}
+
+void RpcServer::add_interceptor(std::shared_ptr<ServerInterceptor> interceptor) {
+    if (interceptor) {
+        interceptors_.push_back(std::move(interceptor));
+    }
+}
+
+void RpcServer::invoke_interceptor_chain(std::size_t idx,
+                                         ServerInterceptorContext& ctx,
+                                         const ServerNext& terminal) const {
+    if (idx >= interceptors_.size()) {
+        terminal();
+        return;
+    }
+    interceptors_[idx]->intercept(ctx, [this, idx, &ctx, &terminal] {
+        invoke_interceptor_chain(idx + 1, ctx, terminal);
+    });
 }
 
 void RpcServer::start() {
@@ -144,13 +163,19 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
         if (use_workers) {
             const uint64_t rid = frame.request_id;
             std::string tid = frame.meta.trace_id();
+            const Deadline received_at = (frame.meta.timeout_ms() > 0)
+                                             ? std::chrono::steady_clock::now()
+                                             : Deadline{};
             auto shared_frame = std::make_shared<DecodedFrame>(std::move(frame));
             batch_req_meta.push_back(QueuedRequestMeta{rid, std::move(tid)});
-            batch_tasks.emplace_back([this, conn, shared_frame] {
-                execute_rpc_request(conn, std::move(*shared_frame));
+            batch_tasks.emplace_back([this, conn, shared_frame, received_at] {
+                execute_rpc_request(conn, std::move(*shared_frame), received_at);
             });
         } else {
-            execute_rpc_request(conn, std::move(frame));
+            const Deadline received_at = (frame.meta.timeout_ms() > 0)
+                                             ? std::chrono::steady_clock::now()
+                                             : Deadline{};
+            execute_rpc_request(conn, std::move(frame), received_at);
         }
     }
 
@@ -165,10 +190,27 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
     }
 }
 
-void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFrame&& frame) {
+void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn,
+                                    DecodedFrame&& frame,
+                                    Deadline received_at) {
     handled_requests_.fetch_add(1, std::memory_order_relaxed);
     const std::string& inbound_trace_id = frame.meta.trace_id();
     log::ScopedTraceId trace_guard(inbound_trace_id);
+
+    // Propagated deadline enforcement: account for worker-queue wait time and
+    // short-circuit already-expired requests before rate limiting or handler work.
+    std::optional<Deadline> req_deadline;
+    std::optional<ScopedDeadline> deadline_guard;
+    if (frame.meta.timeout_ms() > 0) {
+        req_deadline = deadline_after_ms(frame.meta.timeout_ms(), received_at);
+        if (std::chrono::steady_clock::now() >= *req_deadline) {
+            deadline_exceeded_requests_.fetch_add(1, std::memory_order_relaxed);
+            send_error_response(conn, frame.request_id, ERR_DEADLINE_EXCEEDED,
+                                "RPC deadline exceeded before execution", inbound_trace_id);
+            return;
+        }
+        deadline_guard.emplace(*req_deadline);
+    }
 
     // Rate limiting runs before any service execution or cache lookup so retry
     // storms cannot bypass admission control.
@@ -240,6 +282,9 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     ctrl.set_request_id(frame.request_id);
     ctrl.set_attempts_used(frame.meta.attempt());
     ctrl.set_idempotent(frame.meta.idempotent());
+    if (req_deadline.has_value()) {
+        ctrl.set_deadline(*req_deadline);
+    }
     if (!inbound_trace_id.empty()) {
         ctrl.set_trace_id(inbound_trace_id);
     }
@@ -251,7 +296,23 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
 
     NoopClosure done;
     try {
-        svc_entry.service->CallMethod(method, &ctrl, req_msg, resp_msg, &done);
+        if (interceptors_.empty()) {
+            svc_entry.service->CallMethod(method, &ctrl, req_msg, resp_msg, &done);
+        } else {
+            ServerInterceptorContext ictx{
+                frame.meta.service_name(),
+                frame.meta.method_name(),
+                method,
+                req_msg,
+                resp_msg,
+                &ctrl,
+                conn->peer_addr(),
+            };
+            ServerNext terminal = [&] {
+                svc_entry.service->CallMethod(method, &ctrl, req_msg, resp_msg, &done);
+            };
+            invoke_interceptor_chain(0, ictx, terminal);
+        }
     } catch (const std::exception& e) {
         if (!ctrl.Failed()) {
             ctrl.set_error(ERR_INTERNAL, std::string("Unhandled service exception: ") + e.what());
@@ -260,6 +321,12 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
         if (!ctrl.Failed()) {
             ctrl.set_error(ERR_INTERNAL, "Unhandled non-standard service exception");
         }
+    }
+
+    if (req_deadline.has_value() && !ctrl.Failed() &&
+        std::chrono::steady_clock::now() >= *req_deadline) {
+        deadline_exceeded_requests_.fetch_add(1, std::memory_order_relaxed);
+        ctrl.set_error(ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded during server execution");
     }
 
     const std::string& resp_trace_id =
