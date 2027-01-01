@@ -56,12 +56,23 @@ public:
     void set_write_complete_callback(WriteCompleteCallback cb) { write_complete_cb_ = std::move(cb); }
 
 private:
+    struct LifetimeToken {
+        std::mutex loop_mtx;
+        EventLoop* loop{nullptr};
+        std::atomic<bool> alive{true};
+    };
+
     void start_connect_in_loop();
+    void on_dns_resolved_in_loop(uint64_t gen,
+                                 std::vector<SocketAddress> addrs,
+                                 std::string err);
     void try_connect_next_in_loop();
-    void handle_connect_writable(int sockfd);
-    void handle_connect_error(int sockfd);
+    void handle_connect_writable(int sockfd, uint64_t attempt_id);
+    void handle_connect_error(int sockfd, uint64_t attempt_id);
     void finish_connect_success(int sockfd);
     void schedule_reconnect();
+    void cancel_retry_timer_in_loop();
+    void cancel_connecting_in_loop();
     void cleanup_connecting_channel();
     void remove_connection(const TcpConnectionPtr& conn);
 
@@ -69,11 +80,15 @@ private:
     const std::string server_ip_;
     const uint16_t server_port_;
     const std::string name_;
+    std::shared_ptr<LifetimeToken> token_;
 
     std::atomic<bool> connect_requested_{false};
     std::atomic<bool> retry_{false};
     bool connecting_{false};
+    bool resolving_{false};
     int connecting_fd_{-1};
+    uint64_t connect_attempt_id_{0};
+    uint64_t resolve_gen_{0};
     std::unique_ptr<Channel> connecting_channel_;
     std::vector<SocketAddress> resolved_addrs_;
     std::size_t addr_idx_{0};

@@ -1,8 +1,10 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -261,6 +263,25 @@ void test_limiter_concurrent_exactness() {
     assert(local_success.load() == 100);
 }
 
+void test_limiter_non_finite_fail_closed() {
+    const double nan_v = std::numeric_limits<double>::quiet_NaN();
+    const double inf_v = std::numeric_limits<double>::infinity();
+
+    TokenBucketLimiter limiter(1.0, 2.0);
+    assert(!limiter.try_acquire(nan_v));
+    assert(!limiter.try_acquire(inf_v));
+    assert(!limiter.try_acquire(-inf_v));
+    assert(std::isfinite(limiter.available_tokens()));
+    // Normal tokens still work and stay bounded by burst capacity.
+    assert(limiter.try_acquire(1.0));
+    assert(limiter.try_acquire(1.0));
+    assert(!limiter.try_acquire(1.0));
+
+    TokenBucketLimiter bad_ctor(nan_v, inf_v);
+    assert(!bad_ctor.try_acquire(1.0));
+    assert(bad_ctor.available_tokens() == 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +292,7 @@ int main() {
     test_limiter_burst_and_rejection();
     test_limiter_refill_and_cap();
     test_limiter_concurrent_exactness();
+    test_limiter_non_finite_fail_closed();
     std::puts("test_rpc_reliability: ALL TESTS PASSED");
     return 0;
 }

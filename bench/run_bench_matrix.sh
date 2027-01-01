@@ -52,21 +52,45 @@ run_bench "async worker=4 4096B log=off" \
     --io-threads=2 --worker-threads=4 --client-threads=4 --client-io=2 \
     --conns=8 --pipeline=32 --requests=100000 --payload=4096 --crc=1 --log=off
 
+KV_SMOKE_PORT="${KV_SMOKE_PORT:-19091}"
 echo ""
 echo "================================================================"
-echo "== kv smoke test (kv_server :19091 + kv_client)"
+echo "== kv smoke test (kv_server :${KV_SMOKE_PORT} + kv_client)"
 echo "================================================================"
 
+if (exec 3<>"/dev/tcp/127.0.0.1/${KV_SMOKE_PORT}") 2>/dev/null; then
+    exec 3>&-
+    echo "ERROR: port 127.0.0.1:${KV_SMOKE_PORT} is already in use" >&2
+    exit 1
+fi
+
+KV_LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/nanorpc_kv_smoke.XXXXXX")"
 KV_SERVER_PID=""
-cleanup() {
+
+stop_kv_server() {
     if [[ -n "${KV_SERVER_PID}" ]] && kill -0 "${KV_SERVER_PID}" 2>/dev/null; then
         kill -TERM "${KV_SERVER_PID}" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+            if ! kill -0 "${KV_SERVER_PID}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
+        if kill -0 "${KV_SERVER_PID}" 2>/dev/null; then
+            kill -KILL "${KV_SERVER_PID}" 2>/dev/null || true
+        fi
         wait "${KV_SERVER_PID}" 2>/dev/null || true
     fi
+    KV_SERVER_PID=""
+}
+
+cleanup() {
+    stop_kv_server
+    rm -f "${KV_LOG_FILE}"
 }
 trap cleanup EXIT
 
-"${KV_SERVER_BIN}" 19091 >/tmp/nanorpc_kv_server_console.log 2>&1 &
+"${KV_SERVER_BIN}" "${KV_SMOKE_PORT}" >"${KV_LOG_FILE}" 2>&1 &
 KV_SERVER_PID=$!
 
 ready=0
@@ -74,7 +98,8 @@ for _ in $(seq 1 100); do
     if ! kill -0 "${KV_SERVER_PID}" 2>/dev/null; then
         break
     fi
-    if (exec 3<>/dev/tcp/127.0.0.1/19091) 2>/dev/null; then
+    if (exec 3<>"/dev/tcp/127.0.0.1/${KV_SMOKE_PORT}") 2>/dev/null; then
+        exec 3>&-
         ready=1
         break
     fi
@@ -82,19 +107,16 @@ for _ in $(seq 1 100); do
 done
 
 if [[ "${ready}" -ne 1 ]]; then
-    echo "ERROR: kv_server did not start on 127.0.0.1:19091" >&2
-    cat /tmp/nanorpc_kv_server_console.log >&2 || true
+    echo "ERROR: kv_server did not start on 127.0.0.1:${KV_SMOKE_PORT}" >&2
+    cat "${KV_LOG_FILE}" >&2 || true
     exit 1
 fi
 
-"${KV_CLIENT_BIN}" 127.0.0.1 19091
+"${KV_CLIENT_BIN}" 127.0.0.1 "${KV_SMOKE_PORT}"
 
-kill -TERM "${KV_SERVER_PID}"
-wait "${KV_SERVER_PID}"
-KV_SERVER_PID=""
+stop_kv_server
+rm -f "${KV_LOG_FILE}"
 trap - EXIT
-
-rm -f /tmp/nanorpc_bench_async.log
 
 echo ""
 echo "Benchmark matrix and KV smoke test completed."

@@ -59,8 +59,13 @@ public:
             num_threads = 1;
         }
         workers_.reserve(num_threads);
-        for (std::size_t i = 0; i < num_threads; ++i) {
-            workers_.emplace_back(std::thread([this] { worker_loop(); }));
+        try {
+            for (std::size_t i = 0; i < num_threads; ++i) {
+                workers_.emplace_back(std::thread([this] { worker_loop(); }));
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 
@@ -110,7 +115,7 @@ public:
     std::size_t worker_count() const noexcept { return workers_.size(); }
     std::size_t pending_tasks() const { return tasks_.size(); }
     std::size_t completed_tasks() const noexcept {
-        return completed_.load(std::memory_order_relaxed);
+        return completed_.load(std::memory_order_acquire);
     }
 
 private:
@@ -121,20 +126,25 @@ private:
             std::size_t executed = 0;
             for (auto& task : batch) {
                 if (task) {
-                    task();
+                    try {
+                        task();
+                    } catch (...) {
+                        // Isolate bare fire-and-forget task exceptions from killing workers.
+                    }
                     ++executed;
                 }
             }
             if (executed > 0) {
-                completed_.fetch_add(executed, std::memory_order_relaxed);
+                completed_.fetch_add(executed, std::memory_order_release);
             }
         }
     }
 
     BlockingQueue<Task> tasks_;
-    std::vector<ScopedThread> workers_;
     std::mutex join_mtx_;
     std::atomic<std::size_t> completed_{0};
+    // Declared last so all synchronization/state members outlive worker threads.
+    std::vector<ScopedThread> workers_;
 };
 
 }  // namespace nanorpc::concurrent

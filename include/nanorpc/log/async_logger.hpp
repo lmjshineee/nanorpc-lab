@@ -28,6 +28,7 @@ public:
     explicit ScopedTraceId(const std::string& trace_id) noexcept
         : ScopedTraceId(std::string_view(trace_id)) {}
     ScopedTraceId(std::string&&) = delete;
+    ScopedTraceId(const std::string&&) = delete;
     ~ScopedTraceId() noexcept;
 
     ScopedTraceId(const ScopedTraceId&) = delete;
@@ -66,7 +67,10 @@ public:
     const char* data() const noexcept { return data_; }
 
     bool append(const char* buf, std::size_t len) noexcept {
-        if (avail() < len) {
+        if (len == 0) {
+            return true;
+        }
+        if (!buf || avail() < len) {
             return false;
         }
         std::memcpy(cur_, buf, len);
@@ -140,6 +144,7 @@ private:
     std::atomic<LogLevel> level_{LogLevel::kInfo};
     std::atomic<bool> console_echo_{false};
 
+    std::mutex lifecycle_mtx_;
     std::mutex mtx_;
     std::condition_variable cv_;
     std::condition_variable flushed_cv_;
@@ -153,6 +158,7 @@ private:
     std::atomic<uint64_t> dropped_buffers_{0};
     uint64_t flush_seq_{0};
     uint64_t completed_flush_seq_{0};
+    bool backend_exited_{true};
 };
 
 }  // namespace nanorpc::log

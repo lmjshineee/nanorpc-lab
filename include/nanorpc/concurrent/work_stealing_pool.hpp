@@ -55,8 +55,13 @@ public:
             queues_.push_back(std::make_unique<WorkerQueue>());
         }
         workers_.reserve(num_threads);
-        for (std::size_t i = 0; i < num_threads; ++i) {
-            workers_.emplace_back(std::thread([this, i] { worker_loop(i); }));
+        try {
+            for (std::size_t i = 0; i < num_threads; ++i) {
+                workers_.emplace_back(std::thread([this, i] { worker_loop(i); }));
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 
@@ -93,8 +98,8 @@ public:
         if (!enter_producer()) {
             return false;
         }
+        ProducerGuard producer_guard(*this);
         if (reserve_slots(1) == 0) {
-            exit_producer();
             return false;
         }
 
@@ -106,16 +111,18 @@ public:
             target = next_.fetch_add(1, std::memory_order_relaxed) % n;
         }
 
-        {
+        try {
             auto& q = *queues_[target];
             std::lock_guard<std::mutex> qlk(q.mtx);
             q.tasks.push_back(std::move(task));
             q.approx_size.store(q.tasks.size(), std::memory_order_relaxed);
             available_.fetch_add(1, std::memory_order_seq_cst);
+        } catch (...) {
+            queued_.fetch_sub(1, std::memory_order_release);
+            throw;
         }
 
         notify_workers(1);
-        exit_producer();
         return true;
     }
 
@@ -125,51 +132,75 @@ public:
         if (batch.empty() || !enter_producer()) {
             return 0;
         }
+        ProducerGuard producer_guard(*this);
 
         const std::size_t accepted = reserve_slots(batch.size());
         if (accepted == 0) {
-            exit_producer();
             return 0;
         }
 
         const std::size_t n = queues_.size();
-        std::size_t wake_count = 1;
+        std::size_t committed = 0;
+        std::size_t wake_count = std::min(accepted, n);
 
-        if (accepted == 1 && tls_pool_ == this && tls_index_ < n) {
-            auto& q = *queues_[tls_index_];
-            std::lock_guard<std::mutex> qlk(q.mtx);
-            q.tasks.push_back(std::move(batch[0]));
-            q.approx_size.store(q.tasks.size(), std::memory_order_relaxed);
-            available_.fetch_add(1, std::memory_order_seq_cst);
-        } else {
-            // Keep chunks >= kMinBatchChunk to avoid over-fragmenting small bursts
-            // across many locks; idle peers steal if a single worker stalls.
-            const std::size_t desired_shards =
-                (accepted + kMinBatchChunk - 1) / kMinBatchChunk;
-            const std::size_t shards = std::min(desired_shards, n);
-            wake_count = shards;
-            const std::size_t start = next_.fetch_add(shards, std::memory_order_relaxed) % n;
-            const std::size_t base = accepted / shards;
-            const std::size_t rem = accepted % shards;
-
-            std::size_t offset = 0;
-            for (std::size_t s = 0; s < shards; ++s) {
-                const std::size_t count = base + (s < rem ? 1 : 0);
-                const auto order = (s + 1 == shards) ? std::memory_order_seq_cst
-                                                     : std::memory_order_acq_rel;
-                auto& q = *queues_[(start + s) % n];
+        try {
+            if (accepted == 1 && tls_pool_ == this && tls_index_ < n) {
+                auto& q = *queues_[tls_index_];
                 std::lock_guard<std::mutex> qlk(q.mtx);
-                for (std::size_t i = 0; i < count; ++i) {
-                    q.tasks.push_back(std::move(batch[offset + i]));
-                }
+                q.tasks.push_back(std::move(batch[0]));
                 q.approx_size.store(q.tasks.size(), std::memory_order_relaxed);
-                available_.fetch_add(count, order);
-                offset += count;
+                available_.fetch_add(1, std::memory_order_seq_cst);
+                committed = 1;
+            } else {
+                // Keep chunks >= kMinBatchChunk to avoid over-fragmenting small bursts
+                // across many locks, while waking enough sleeping peers to steal.
+                const std::size_t desired_shards =
+                    (accepted + kMinBatchChunk - 1) / kMinBatchChunk;
+                const std::size_t shards = std::min(desired_shards, n);
+                const std::size_t start = next_.fetch_add(shards, std::memory_order_relaxed) % n;
+                const std::size_t base = accepted / shards;
+                const std::size_t rem = accepted % shards;
+
+                std::size_t offset = 0;
+                for (std::size_t s = 0; s < shards; ++s) {
+                    const std::size_t count = base + (s < rem ? 1 : 0);
+                    const auto order = (s + 1 == shards) ? std::memory_order_seq_cst
+                                                         : std::memory_order_acq_rel;
+                    auto& q = *queues_[(start + s) % n];
+                    std::size_t shard_pushed = 0;
+                    {
+                        std::lock_guard<std::mutex> qlk(q.mtx);
+                        try {
+                            for (std::size_t i = 0; i < count; ++i) {
+                                q.tasks.push_back(std::move(batch[offset + i]));
+                                ++shard_pushed;
+                            }
+                        } catch (...) {
+                            if (shard_pushed > 0) {
+                                q.approx_size.store(q.tasks.size(), std::memory_order_relaxed);
+                                available_.fetch_add(shard_pushed, std::memory_order_seq_cst);
+                                committed += shard_pushed;
+                            }
+                            throw;
+                        }
+                        q.approx_size.store(q.tasks.size(), std::memory_order_relaxed);
+                        available_.fetch_add(shard_pushed, order);
+                    }
+                    committed += shard_pushed;
+                    offset += count;
+                }
             }
+        } catch (...) {
+            if (committed < accepted) {
+                queued_.fetch_sub(accepted - committed, std::memory_order_release);
+            }
+            if (committed > 0) {
+                notify_workers(std::min(committed, n));
+            }
+            throw;
         }
 
         notify_workers(wake_count);
-        exit_producer();
         return accepted;
     }
 
@@ -197,13 +228,19 @@ public:
         return queued_.load(std::memory_order_relaxed);
     }
     std::size_t completed_tasks() const noexcept {
-        return completed_.load(std::memory_order_relaxed);
+        return completed_.load(std::memory_order_acquire);
     }
     uint64_t steal_count() const noexcept {
         return steal_count_.load(std::memory_order_relaxed);
     }
 
 private:
+    struct ProducerGuard {
+        WorkStealingPool& pool;
+        explicit ProducerGuard(WorkStealingPool& p) noexcept : pool(p) {}
+        ~ProducerGuard() noexcept { pool.exit_producer(); }
+    };
+
     bool enter_producer() noexcept {
         uint64_t g = gate_.load(std::memory_order_acquire);
         while ((g & kStopBit) == 0) {
@@ -310,6 +347,13 @@ private:
     void worker_loop(std::size_t idx) {
         tls_pool_ = this;
         tls_index_ = idx;
+        struct TlsResetGuard {
+            ~TlsResetGuard() noexcept {
+                tls_pool_ = nullptr;
+                tls_index_ = 0;
+            }
+        } tls_guard;
+
         std::vector<Task> local_batch;
         local_batch.reserve(kMaxLocalBatch);
 
@@ -319,12 +363,16 @@ private:
                 std::size_t executed = 0;
                 for (auto& task : local_batch) {
                     if (task) {
-                        task();
+                        try {
+                            task();
+                        } catch (...) {
+                            // Isolate fire-and-forget task exceptions from killing workers.
+                        }
                         ++executed;
                     }
                 }
                 if (executed > 0) {
-                    completed_.fetch_add(executed, std::memory_order_relaxed);
+                    completed_.fetch_add(executed, std::memory_order_release);
                 }
                 continue;
             }
@@ -332,8 +380,12 @@ private:
             Task stolen;
             if (try_steal_task(idx, stolen)) {
                 if (stolen) {
-                    stolen();
-                    completed_.fetch_add(1, std::memory_order_relaxed);
+                    try {
+                        stolen();
+                    } catch (...) {
+                        // Isolate fire-and-forget task exceptions from killing workers.
+                    }
+                    completed_.fetch_add(1, std::memory_order_release);
                 }
                 continue;
             }
@@ -362,12 +414,10 @@ private:
                 std::this_thread::yield();
             }
         }
-        tls_pool_ = nullptr;
     }
 
     const std::size_t max_queue_size_;
     std::vector<std::unique_ptr<WorkerQueue>> queues_;
-    std::vector<ScopedThread> workers_;
     std::mutex join_mtx_;
     std::mutex sleep_mtx_;
     std::condition_variable cv_;
@@ -380,6 +430,8 @@ private:
     std::atomic<std::size_t> next_{0};
     std::atomic<std::size_t> completed_{0};
     std::atomic<uint64_t> steal_count_{0};
+    // Declared last so queues/mutexes/atomics outlive worker threads on ctor unwind.
+    std::vector<ScopedThread> workers_;
 
     inline static thread_local WorkStealingPool* tls_pool_ = nullptr;
     inline static thread_local std::size_t tls_index_ = 0;

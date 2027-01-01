@@ -9,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -799,6 +800,195 @@ void test_trace_and_headers_propagation() {
     std::cout << "[PASS] trace_id & headers propagation (2-hop auto-inherit, AsyncLogger, errors, retries)\n";
 }
 
+class HardeningTestService final : public nanorpc::example::KvService {
+public:
+    std::atomic<bool> block_echo{false};
+    std::promise<void> worker_entered;
+    std::atomic<bool> worker_entered_set{false};
+
+    void Echo(google::protobuf::RpcController* controller,
+              const EchoRequest* request,
+              EchoResponse* response,
+              google::protobuf::Closure* done) override {
+        auto* nano_ctrl = dynamic_cast<NanoRpcController*>(controller);
+        if (request->payload() == "throw_me") {
+            if (nano_ctrl) {
+                nano_ctrl->set_response_header("x-before-throw", "yes");
+            }
+            throw std::runtime_error("service exploded");
+        }
+        if (request->payload() == "block_worker") {
+            if (!worker_entered_set.exchange(true)) {
+                worker_entered.set_value();
+            }
+            while (block_echo.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+        response->set_payload(request->payload());
+        response->set_server_attempt_seen(1);
+        if (done) {
+            done->Run();
+        }
+    }
+
+    void Put(google::protobuf::RpcController*, const PutRequest*, PutResponse*,
+             google::protobuf::Closure* done) override {
+        if (done) done->Run();
+    }
+
+    void Get(google::protobuf::RpcController*, const GetRequest*, GetResponse*,
+             google::protobuf::Closure* done) override {
+        if (done) done->Run();
+    }
+};
+
+void test_rpc_hardening_regressions() {
+    // 1. FrameCodec::encode rejects oversized body fail-closed.
+    {
+        RpcMeta meta;
+        meta.set_msg_type(nanorpc::rpc::MSG_REQUEST);
+        const std::string oversized(FrameCodec::kMaxBodySize + 1, 'a');
+        bool threw = false;
+        try {
+            (void)FrameCodec::encode(1, meta, oversized, false);
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        assert(threw);
+    }
+
+    std::promise<EventLoop*> base_ready;
+    auto base_fut = base_ready.get_future();
+    std::thread base_thread([&base_ready] {
+        EventLoop loop;
+        base_ready.set_value(&loop);
+        loop.loop();
+    });
+    EventLoop* base_loop = base_fut.get();
+
+    HardeningTestService svc;
+    RpcServerOptions opts;
+    opts.listen_ip = "127.0.0.1";
+    opts.listen_port = 0;
+    opts.io_threads = 1;
+    opts.worker_threads = 1;
+    opts.max_worker_queue = 1;
+    opts.enable_crc = true;
+
+    RpcServer server(base_loop, opts);
+    server.register_service(&svc);
+    server.start();
+
+    ConnPoolOptions popts;
+    popts.pool_size = 1;
+    popts.io_threads = 1;
+    popts.connect_timeout_ms = 1000;
+    popts.heartbeat_interval_ms = 1000;
+    popts.enable_crc = true;
+
+    // 2. Service handler exception returns ERR_INTERNAL with trace_id & headers, server survives.
+    {
+        auto shared_pool = std::make_shared<nanorpc::rpc::ConnPool>("127.0.0.1", server.port(), popts);
+        {
+            NanoRpcChannel channel(shared_pool);
+            KvService_Stub stub(&channel);
+
+            EchoRequest req;
+            req.set_payload("throw_me");
+            EchoResponse resp;
+            NanoRpcController ctrl;
+            ctrl.set_timeout_ms(2000);
+            ctrl.set_trace_id("trace-exc-001");
+            stub.Echo(&ctrl, &req, &resp, nullptr);
+            assert(ctrl.Failed());
+            assert(ctrl.error_code() == nanorpc::rpc::ERR_INTERNAL);
+            assert(ctrl.trace_id() == "trace-exc-001");
+            assert(ctrl.get_response_header("x-before-throw") == "yes");
+
+            // Server stays healthy after handler exception.
+            EchoRequest ok_req;
+            ok_req.set_payload("still-alive");
+            EchoResponse ok_resp;
+            NanoRpcController ok_ctrl;
+            ok_ctrl.set_timeout_ms(2000);
+            stub.Echo(&ok_ctrl, &ok_req, &ok_resp, nullptr);
+            assert(!ok_ctrl.Failed());
+            assert(ok_resp.payload() == "still-alive");
+        }
+        // Destroying NanoRpcChannel with owns_pool_ == false while shared_pool stays alive must not UAF.
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        shared_pool->stop();
+    }
+
+    // 3. Overload rejection preserves request trace_id (PR #3 review regression).
+    {
+        NanoRpcChannel channel("127.0.0.1", server.port(), popts);
+        KvService_Stub stub(&channel);
+
+        svc.block_echo.store(true, std::memory_order_release);
+        auto entered_fut = svc.worker_entered.get_future();
+
+        std::thread blocker([&stub] {
+            EchoRequest req;
+            req.set_payload("block_worker");
+            EchoResponse resp;
+            NanoRpcController ctrl;
+            ctrl.set_timeout_ms(5000);
+            stub.Echo(&ctrl, &req, &resp, nullptr);
+        });
+        assert(entered_fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+
+        // Fill the 1-slot worker queue, then overflow it and check that rejected response keeps trace_id.
+        struct Probe {
+            EchoRequest req;
+            EchoResponse resp;
+            NanoRpcController ctrl;
+            std::promise<void> done_p;
+            struct Closure final : public google::protobuf::Closure {
+                std::promise<void>* p;
+                explicit Closure(std::promise<void>* ptr) : p(ptr) {}
+                void Run() override { p->set_value(); }
+            } closure{&done_p};
+        };
+
+        std::vector<std::unique_ptr<Probe>> probes;
+        for (int i = 0; i < 6; ++i) {
+            auto pr = std::make_unique<Probe>();
+            pr->req.set_payload("overload-" + std::to_string(i));
+            pr->ctrl.set_timeout_ms(5000);
+            pr->ctrl.set_trace_id("trace-ov-" + std::to_string(i));
+            stub.Echo(&pr->ctrl, &pr->req, &pr->resp, &pr->closure);
+            probes.push_back(std::move(pr));
+        }
+
+        // Release blocked worker so queued ones finish too.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        svc.block_echo.store(false, std::memory_order_release);
+        blocker.join();
+
+        bool saw_overloaded_with_trace = false;
+        for (int i = 0; i < 6; ++i) {
+            auto f = probes[static_cast<std::size_t>(i)]->done_p.get_future();
+            assert(f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+            const auto& c = probes[static_cast<std::size_t>(i)]->ctrl;
+            if (c.Failed() && c.error_code() == nanorpc::rpc::ERR_INTERNAL &&
+                c.ErrorText().find("overloaded") != std::string::npos) {
+                assert(c.trace_id() == "trace-ov-" + std::to_string(i));
+                saw_overloaded_with_trace = true;
+            }
+        }
+        assert(saw_overloaded_with_trace);
+        channel.shutdown();
+    }
+
+    server.stop();
+    base_loop->quit();
+    base_thread.join();
+
+    std::cout << "[PASS] RPC hardening regressions (FrameCodec bounds, handler exception, shared ConnPool, overload trace_id)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -851,6 +1041,7 @@ int main() {
     test_work_stealing_rpc_server();
     test_rpc_over_uds_ipv6_and_dns();
     test_trace_and_headers_propagation();
+    test_rpc_hardening_regressions();
 
     std::cout << "All rpc_framework tests passed.\n";
     return 0;

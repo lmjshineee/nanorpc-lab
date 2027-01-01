@@ -3,6 +3,7 @@
 #include "nanorpc/net/event_loop.hpp"
 #include "nanorpc/log/async_logger.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <netinet/in.h>
@@ -13,6 +14,9 @@
 namespace nanorpc::net {
 
 namespace {
+
+// Clamp per-syscall write/send size well below INT_MAX (required on macOS/Darwin).
+constexpr std::size_t kMaxSingleWrite = 64 * 1024 * 1024;
 
 void configure_tcp_socket(int fd) {
     int opt = 1;
@@ -65,15 +69,12 @@ void TcpConnection::connect_established() {
 
 void TcpConnection::connect_destroyed() {
     flush_queued_ = false;
-    State expected = State::kConnected;
-    if (state_.compare_exchange_strong(expected, State::kDisconnected, std::memory_order_acq_rel)) {
-        channel_->disable_all();
+    const State prev = state_.exchange(State::kDisconnected, std::memory_order_acq_rel);
+    channel_->disable_all();
+    if (prev == State::kConnected || prev == State::kDisconnecting) {
         if (connection_cb_) {
             connection_cb_(shared_from_this());
         }
-    } else {
-        state_.store(State::kDisconnected, std::memory_order_release);
-        channel_->disable_all();
     }
     channel_->remove();
 }
@@ -112,6 +113,13 @@ void TcpConnection::send_in_loop(const void* data, std::size_t len) {
 
     // Coalesce sends issued while the owner loop is dispatching events/functors.
     if (loop_->in_batch() && !channel_->is_writing()) {
+        if (max_output_bytes_ > 0 &&
+            (len > max_output_bytes_ || output_buffer_.readable_bytes() > max_output_bytes_ - len)) {
+            LOG_WARN("TcpConnection [%s] output buffer exceeded cap (%zu bytes), closing",
+                     name_.c_str(), max_output_bytes_);
+            handle_close();
+            return;
+        }
         output_buffer_.append(data, len);
         if (output_buffer_.readable_bytes() >= 65536) {
             flush_output_in_loop();
@@ -128,10 +136,11 @@ void TcpConnection::send_in_loop(const void* data, std::size_t len) {
 
     // Fast path: write directly to kernel socket buffer if output queue is currently empty
     if (!channel_->is_writing() && output_buffer_.readable_bytes() == 0) {
+        const std::size_t to_write = std::min(len, kMaxSingleWrite);
 #if defined(MSG_NOSIGNAL)
-        nwrote = ::send(sockfd_, data, len, MSG_NOSIGNAL);
+        nwrote = ::send(sockfd_, data, to_write, MSG_NOSIGNAL);
 #else
-        nwrote = ::write(sockfd_, data, len);
+        nwrote = ::write(sockfd_, data, to_write);
 #endif
         if (nwrote >= 0) {
             remaining = len - static_cast<std::size_t>(nwrote);
@@ -144,7 +153,7 @@ void TcpConnection::send_in_loop(const void* data, std::size_t len) {
             }
         } else {
             nwrote = 0;
-            if (errno != EWOULDBLOCK && errno != EAGAIN) {
+            if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
                 if (errno == EPIPE || errno == ECONNRESET) {
                     fault_error = true;
                 }
@@ -152,7 +161,20 @@ void TcpConnection::send_in_loop(const void* data, std::size_t len) {
         }
     }
 
-    if (!fault_error && remaining > 0) {
+    if (fault_error) {
+        handle_close();
+        return;
+    }
+
+    if (remaining > 0) {
+        if (max_output_bytes_ > 0 &&
+            (remaining > max_output_bytes_ ||
+             output_buffer_.readable_bytes() > max_output_bytes_ - remaining)) {
+            LOG_WARN("TcpConnection [%s] output buffer exceeded cap (%zu bytes), closing",
+                     name_.c_str(), max_output_bytes_);
+            handle_close();
+            return;
+        }
         output_buffer_.append(static_cast<const char*>(data) + nwrote, remaining);
         if (!channel_->is_writing()) {
             channel_->enable_writing();
@@ -184,7 +206,7 @@ void TcpConnection::flush_output_in_loop() {
         return;
     }
 
-    const std::size_t len = output_buffer_.readable_bytes();
+    const std::size_t len = std::min(output_buffer_.readable_bytes(), kMaxSingleWrite);
 #if defined(MSG_NOSIGNAL)
     const ssize_t nwrote = ::send(sockfd_, output_buffer_.peek(), len, MSG_NOSIGNAL);
 #else
@@ -202,9 +224,14 @@ void TcpConnection::flush_output_in_loop() {
         }
     }
 
-    if (!fault_error && output_buffer_.readable_bytes() > 0) {
+    if (fault_error) {
+        handle_close();
+        return;
+    }
+
+    if (output_buffer_.readable_bytes() > 0) {
         channel_->enable_writing();
-    } else if (!fault_error && output_buffer_.readable_bytes() == 0) {
+    } else if (output_buffer_.readable_bytes() == 0) {
         if (write_complete_cb_) {
             loop_->queue_in_loop([self = shared_from_this()] {
                 if (self->write_complete_cb_) {
@@ -220,8 +247,14 @@ void TcpConnection::flush_output_in_loop() {
 
 void TcpConnection::force_close() {
     State cur = state_.load(std::memory_order_acquire);
-    if (cur == State::kConnected || cur == State::kDisconnecting) {
-        state_.store(State::kDisconnecting, std::memory_order_release);
+    while (cur == State::kConnected) {
+        if (state_.compare_exchange_weak(
+                cur, State::kDisconnecting, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            loop_->queue_in_loop([self = shared_from_this()] { self->handle_close(); });
+            return;
+        }
+    }
+    if (cur == State::kDisconnecting) {
         loop_->queue_in_loop([self = shared_from_this()] { self->handle_close(); });
     }
 }
@@ -230,6 +263,12 @@ void TcpConnection::handle_read() {
     int saved_errno = 0;
     const ssize_t n = input_buffer_.read_fd(sockfd_, &saved_errno);
     if (n > 0) {
+        if (max_input_bytes_ > 0 && input_buffer_.readable_bytes() > max_input_bytes_) {
+            LOG_WARN("TcpConnection [%s] input buffer exceeded cap (%zu bytes), closing",
+                     name_.c_str(), max_input_bytes_);
+            handle_close();
+            return;
+        }
         if (message_cb_) {
             message_cb_(shared_from_this(), &input_buffer_);
         }
@@ -237,8 +276,11 @@ void TcpConnection::handle_read() {
         handle_close();
     } else {
         if (saved_errno != EAGAIN && saved_errno != EWOULDBLOCK && saved_errno != EINTR) {
-            errno = saved_errno;
-            handle_error();
+            if (saved_errno != ECONNRESET && saved_errno != EPIPE) {
+                LOG_WARN("TcpConnection [%s] read error: %s",
+                         name_.c_str(), std::strerror(saved_errno));
+            }
+            handle_close();
         }
     }
 }
@@ -247,10 +289,11 @@ void TcpConnection::handle_write() {
     if (!channel_->is_writing()) {
         return;
     }
+    const std::size_t to_write = std::min(output_buffer_.readable_bytes(), kMaxSingleWrite);
 #if defined(MSG_NOSIGNAL)
-    const ssize_t n = ::send(sockfd_, output_buffer_.peek(), output_buffer_.readable_bytes(), MSG_NOSIGNAL);
+    const ssize_t n = ::send(sockfd_, output_buffer_.peek(), to_write, MSG_NOSIGNAL);
 #else
-    const ssize_t n = ::write(sockfd_, output_buffer_.peek(), output_buffer_.readable_bytes());
+    const ssize_t n = ::write(sockfd_, output_buffer_.peek(), to_write);
 #endif
     if (n > 0) {
         output_buffer_.retrieve(static_cast<std::size_t>(n));
@@ -295,8 +338,11 @@ void TcpConnection::handle_error() {
     if (::getsockopt(sockfd_, SOL_SOCKET, SO_ERROR, &optval, &optlen) < 0) {
         optval = errno;
     }
-    if (optval != 0 && optval != ECONNRESET && optval != EPIPE) {
-        LOG_WARN("TcpConnection [%s] socket error: %s", name_.c_str(), std::strerror(optval));
+    if (optval != 0) {
+        if (optval != ECONNRESET && optval != EPIPE) {
+            LOG_WARN("TcpConnection [%s] socket error: %s", name_.c_str(), std::strerror(optval));
+        }
+        handle_close();
     }
 }
 

@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -20,7 +22,7 @@ public:
     static constexpr std::size_t kInitialSize = 4096;
 
     explicit Buffer(std::size_t initial_size = kInitialSize)
-        : buf_(kCheapPrepend + initial_size),
+        : buf_(checked_initial_capacity(initial_size)),
           reader_idx_(kCheapPrepend),
           writer_idx_(kCheapPrepend) {}
 
@@ -142,18 +144,38 @@ public:
     // while large bursts are drained in a single syscall.
     ssize_t read_fd(int fd, int* saved_errno);
 
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    static uint16_t host_to_be16(uint16_t v) noexcept { return v; }
+    static uint32_t host_to_be32(uint32_t v) noexcept { return v; }
+    static uint64_t host_to_be64(uint64_t v) noexcept { return v; }
+    static uint16_t be16_to_host(uint16_t v) noexcept { return v; }
+    static uint32_t be32_to_host(uint32_t v) noexcept { return v; }
+    static uint64_t be64_to_host(uint64_t v) noexcept { return v; }
+#else
     static uint16_t host_to_be16(uint16_t v) noexcept { return __builtin_bswap16(v); }
     static uint32_t host_to_be32(uint32_t v) noexcept { return __builtin_bswap32(v); }
     static uint64_t host_to_be64(uint64_t v) noexcept { return __builtin_bswap64(v); }
     static uint16_t be16_to_host(uint16_t v) noexcept { return __builtin_bswap16(v); }
     static uint32_t be32_to_host(uint32_t v) noexcept { return __builtin_bswap32(v); }
     static uint64_t be64_to_host(uint64_t v) noexcept { return __builtin_bswap64(v); }
+#endif
 
 private:
+    static std::size_t checked_initial_capacity(std::size_t initial_size) {
+        if (initial_size > std::numeric_limits<std::size_t>::max() - kCheapPrepend) {
+            throw std::length_error("Buffer initial_size overflow");
+        }
+        return kCheapPrepend + initial_size;
+    }
+
     char* begin() noexcept { return buf_.data(); }
     const char* begin() const noexcept { return buf_.data(); }
 
     void make_space(std::size_t len) {
+        if (len > std::numeric_limits<std::size_t>::max() - kCheapPrepend ||
+            len > std::numeric_limits<std::size_t>::max() - writer_idx_) {
+            throw std::length_error("Buffer length overflow");
+        }
         if (writable_bytes() + prependable_bytes() < len + kCheapPrepend) {
             buf_.resize(writer_idx_ + len);
         } else {

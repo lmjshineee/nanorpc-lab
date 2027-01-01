@@ -7,7 +7,7 @@
 - **零额外重依赖**：核心静态库 `nanorpc::nanorpc` 仅依赖标准线程库与 Protobuf。
 - **跨平台事件驱动**：Linux 原生 `epoll` + `eventfd`，macOS/BSD 原生 `kqueue` + `pipe`。
 - **实测高性能**：经多轮 profiling 调优，64B 流水线小包达 **macOS TCP ~55 万 QPS / macOS UDS ~78 万 QPS / Linux `epoll` ~71 万 QPS**，4KB 大包吞吐达 **1,018 MB/s（~8.15 Gbps）**，开启异步日志性能保留 **99.1%**。
-- **高可用与严格验证**：内置令牌桶限流、16 分片 LRU+TTL 幂等去重、客户端 `RR`/`SWRR`/`P2C` 负载均衡与故障摘除/failover；8 套单测与端到端可靠性测试全量通过 **Release + ASan/UBSan + TSan**。
+- **高可用与严格验证**：内置令牌桶限流、16 分片 LRU+TTL 幂等去重、客户端 `RR`/`SWRR`/`P2C` 负载均衡与故障摘除/failover；9 套单测与端到端可靠性测试全量通过 **Release + ASan/UBSan + TSan**。
 
 ## 架构概览
 
@@ -33,7 +33,7 @@ Server: Main Reactor (accept) ──► Sub-Reactors (epoll / kqueue, 64KB readv
   - `05_virtual_inheritance.cpp` & `run_lab05.sh`：普通菱形继承 vs 虚菱形继承布局、`vbase_offset`/`offset_to_top` 负槽位与 construction vtable 验证
 - **`include/nanorpc/concurrent/`（阶段 2：C++17 核心并发组件）**
   - `blocking_queue.hpp`：有界/无界线程安全阻塞队列（背压、超时弹出、`try_push_batch`、自适应 `pop_batch`、优雅关闭排空）
-  - `thread_pool.hpp`：`140` 行（严格 ≤200 行），含 `ScopedThread` RAII、`submit`/`future`、零分配 `post` 快路径、批量入/出队与幂等优雅停机
+  - `thread_pool.hpp`：`150` 行（严格 ≤200 行），含 `ScopedThread` RAII、`submit`/`future`、零分配 `post` 快路径、批量入/出队与幂等优雅停机
   - `work_stealing_pool.hpp`：每 worker 缓存行对齐独立双端队列线程池（本地自适应 LIFO 批量弹出、`approx_size` + `try_to_lock` 非阻塞 FIFO 窃取、`max_queue_size` 背压与 `try_post_batch` 分块批量提交），已作为可选执行器接入 `RpcServer`，配套微基准 `bench/thread_pool_bench.cpp`
 - **`include/nanorpc/log/` & `src/log/`（阶段 3：双缓冲异步日志）**
   - `async_logger.{hpp,cpp}`：仿 `muduo` 4MB 定长缓冲块双缓冲/多缓冲交换，前端栈格式化零堆分配，后端批量刷盘与超载丢弃保护；提供零分配 RAII `ScopedTraceId` 线程局部上下文守卫，自动为同请求日志打上 `[trace:<id>]` 标签
@@ -64,7 +64,7 @@ Server: Main Reactor (accept) ──► Sub-Reactors (epoll / kqueue, 64KB readv
 
 ## 快速构建与验证
 
-### 1. Release 编译与测试（8/8 套件）
+### 1. Release 编译与测试（9/9 套件）
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -72,7 +72,7 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-包含 8 项测试：`test_thread_pool`、`test_async_logger`、`test_reactor_net`、`test_rpc_framework`、`test_rpc_reliability`、`test_work_stealing_pool`、`test_load_balancer`、`test_rpc_e2e_reliability`。
+包含 9 项测试：`test_thread_pool`、`test_async_logger`、`test_reactor_net`、`test_rpc_framework`、`test_rpc_reliability`、`test_work_stealing_pool`、`test_load_balancer`、`test_rpc_e2e_reliability`、`test_bench_parser`。
 
 运行阶段 1 底层实验：
 

@@ -7,7 +7,9 @@
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <netinet/in.h>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -871,6 +873,141 @@ void test_uds_ipv6_and_dns_transports() {
     std::cout << "[PASS] UDS (AF_UNIX + unlink safety), IPv6 ([::1]), and DNS (localhost fallback)\n";
 }
 
+void test_hardening_regressions() {
+    // 1. Pre-loop quit() must not be overwritten by EventLoop::loop().
+    {
+        EventLoop loop;
+        loop.quit();
+        loop.loop();
+    }
+
+    // 2. TimerQueue: cancelling a sibling timer due in the same batch suppresses it,
+    //    default_ms < 0 returns the timer delay, and huge durations saturate safely.
+    {
+        nanorpc::net::TimerQueue tq;
+        const auto now = std::chrono::steady_clock::now();
+        const auto id_a = nanorpc::net::TimerQueue::allocate_id();
+        const auto id_b = nanorpc::net::TimerQueue::allocate_id();
+        bool b_ran = false;
+        tq.add_timer_in_loop(id_a, now, 0ms, [&tq, id_b] { tq.cancel_in_loop(id_b); });
+        tq.add_timer_in_loop(id_b, now, 0ms, [&b_ran] { b_ran = true; });
+        tq.process_expired(now);
+        assert(!b_ran);
+
+        const auto id_c = nanorpc::net::TimerQueue::allocate_id();
+        tq.add_timer_in_loop(id_c, now + 50ms, 0ms, [] {});
+        const int timeout_neg_default = tq.next_timeout_ms(now, -1);
+        assert(timeout_neg_default > 0 && timeout_neg_default <= 50);
+
+        const auto clamped = nanorpc::net::TimerQueue::add_duration_clamped(
+            now, std::chrono::milliseconds::max());
+        assert(clamped > now);
+    }
+
+    // 3. Buffer overflow protection.
+    {
+        Buffer buf;
+        bool threw = false;
+        try {
+            buf.ensure_writable(std::numeric_limits<std::size_t>::max());
+        } catch (const std::length_error&) {
+            threw = true;
+        }
+        assert(threw);
+    }
+
+    // 4. SocketAddress IPv6 scope ID preservation, "[]" rejection, and NUL UDS rejection.
+    {
+        struct sockaddr_in6 sin6{};
+        sin6.sin6_family = AF_INET6;
+        sin6.sin6_port = htons(8443);
+        sin6.sin6_addr.s6_addr[0] = 0xfe;
+        sin6.sin6_addr.s6_addr[1] = 0x80;
+        sin6.sin6_addr.s6_addr[15] = 0x01;
+        sin6.sin6_scope_id = 1;
+        const auto scoped = SocketAddress::from_sockaddr(
+            reinterpret_cast<const struct sockaddr*>(&sin6), sizeof(sin6));
+        const std::string formatted = scoped.to_string();
+        assert(formatted.find('%') != std::string::npos);
+        assert(formatted.find(":8443") != std::string::npos);
+
+        std::string err;
+        assert(SocketAddress::resolve("[]", 8080, true, &err).empty());
+        assert(!err.empty());
+
+        std::string nul_uds = "unix:///tmp/a";
+        nul_uds.push_back('\0');
+        nul_uds += "b.sock";
+        assert(SocketAddress::resolve(nul_uds, 0, false, &err).empty());
+        assert(!err.empty());
+    }
+
+    // 5. TcpServer refuses to hijack a live Unix domain socket listener.
+    {
+        const std::string uds_path =
+            "/tmp/nanorpc_live_uds_" + std::to_string(::getpid()) + ".sock";
+        const std::string uds_ep = "unix://" + uds_path;
+        std::remove(uds_path.c_str());
+
+        std::promise<EventLoop*> ready;
+        auto fut = ready.get_future();
+        std::thread loop_thread([&ready] {
+            EventLoop loop;
+            ready.set_value(&loop);
+            loop.loop();
+        });
+        EventLoop* loop = fut.get();
+
+        {
+            TcpServer live_server(loop, uds_ep, 0, "LiveUdsServer");
+            live_server.set_thread_num(0);
+            live_server.start();
+
+            bool second_threw = false;
+            try {
+                TcpServer hijacker(loop, uds_ep, 0, "HijackUdsServer");
+            } catch (const std::runtime_error&) {
+                second_threw = true;
+            }
+            assert(second_threw);
+
+            struct stat st{};
+            assert(::lstat(uds_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode));
+            live_server.stop();
+        }
+        loop->quit();
+        loop_thread.join();
+
+        struct stat st{};
+        assert(::lstat(uds_path.c_str(), &st) != 0);
+    }
+
+    // 6. Cross-thread TcpClient destruction while loop is running must not race or UAF.
+    {
+        std::promise<EventLoop*> ready;
+        auto fut = ready.get_future();
+        std::thread loop_thread([&ready] {
+            EventLoop loop;
+            ready.set_value(&loop);
+            loop.loop();
+        });
+        EventLoop* loop = fut.get();
+
+        {
+            TcpClient client(loop, "127.0.0.1", 1, "OffLoopDestroyClient");
+            client.enable_retry(true);
+            client.connect();
+            std::this_thread::sleep_for(20ms);
+            // Destroy directly from main thread (non-loop thread).
+        }
+
+        loop->quit();
+        loop_thread.join();
+    }
+
+    std::cout << "[PASS] Reactor net hardening regressions (pre-loop quit, timers, buffer, UDS hijack, off-loop TcpClient)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -880,6 +1017,7 @@ int main() {
     test_coalesced_send_and_graceful_shutdown();
     test_socket_address_parsing();
     test_uds_ipv6_and_dns_transports();
+    test_hardening_regressions();
     std::cout << "All reactor_net tests passed.\n";
     return 0;
 }

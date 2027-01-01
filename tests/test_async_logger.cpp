@@ -194,12 +194,56 @@ void test_scoped_trace_id_logging() {
     std::cout << "[PASS] ScopedTraceId nested save/restore and AsyncLogger trace tagging\n";
 }
 
+void test_log_sanitization_level_and_concurrent_stop() {
+    constexpr const char* kSanitizeLog = "/tmp/nanorpc_test_sanitize.log";
+    std::remove(kSanitizeLog);
+
+    {
+        AsyncLogger logger(kSanitizeLog, std::chrono::milliseconds(50));
+        logger.set_level(LogLevel::kWarn);
+        logger.start();
+
+        // Direct logf() must respect level_.
+        logger.logf(LogLevel::kInfo, __FILE__, __LINE__, "should-be-filtered");
+
+        // Untrusted trace_id and body with CR/LF/ESC/']' must be sanitized into a single line.
+        const std::string dirty_trace = "abc]\r\n[ERROR] forged\x1b[31m";
+        nanorpc::log::ScopedTraceId guard(dirty_trace);
+        logger.logf(LogLevel::kWarn, __FILE__, __LINE__, "body-line1\r\nFAKE-LINE2\x1b[0m");
+
+        logger.flush_sync();
+
+        // Concurrent stop() callers must serialize cleanly without race or early return.
+        std::thread stopper([&logger] { logger.stop(); });
+        logger.stop();
+        stopper.join();
+    }
+
+    std::ifstream ifs(kSanitizeLog);
+    assert(ifs.is_open());
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        lines.push_back(line);
+    }
+    assert(lines.size() == 1);
+    assert(lines[0].find("should-be-filtered") == std::string::npos);
+    assert(lines[0].find("body-line1") != std::string::npos);
+    assert(lines[0].find('\r') == std::string::npos);
+    assert(lines[0].find('\x1b') == std::string::npos);
+    assert(lines[0].find("[trace:abc_") != std::string::npos);
+
+    std::remove(kSanitizeLog);
+    std::cout << "[PASS] AsyncLogger sanitization, direct logf level filter, and concurrent stop\n";
+}
+
 }  // namespace
 
 int main() {
     test_concurrency_correctness();
     test_sync_vs_async_throughput();
     test_scoped_trace_id_logging();
+    test_log_sanitization_level_and_concurrent_stop();
 
     std::remove(kCorrectnessLog);
     std::remove(kSyncBenchLog);

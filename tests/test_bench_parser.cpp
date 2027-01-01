@@ -136,6 +136,53 @@ void test_non_numeric_field() {
     CHECK(err.find("Wall Time") != std::string::npos);
 }
 
+void test_negative_hex_and_non_monotonic_rejected() {
+    // Negative QPS must fail closed.
+    {
+        std::string out =
+            "Successes: 10 Failures: 0 Retries: 0\n"
+            "Wall Time (ms): 1.00\n"
+            "QPS (req/s): -1000.00\n"
+            "Wire Throughput (MB/s): 1.00\n"
+            "Latency (us): avg=1.00 min=1 p50=1 p90=1 p95=1 p99=1 p99.9=1 max=1\n";
+        std::string err;
+        CHECK(!dashboard::parse_bench_output(out, err).has_value());
+    }
+    // Hex float must fail closed.
+    {
+        std::string out =
+            "Successes: 10 Failures: 0 Retries: 0\n"
+            "Wall Time (ms): 0x1p4\n"
+            "QPS (req/s): 1000.00\n"
+            "Wire Throughput (MB/s): 1.00\n"
+            "Latency (us): avg=1.00 min=1 p50=1 p90=1 p95=1 p99=1 p99.9=1 max=1\n";
+        std::string err;
+        CHECK(!dashboard::parse_bench_output(out, err).has_value());
+    }
+    // \f-1 negative integer wraparound bypass must fail closed.
+    {
+        std::string out =
+            "Successes: \f-1 Failures: 0 Retries: 0\n"
+            "Wall Time (ms): 1.00\n"
+            "QPS (req/s): 1000.00\n"
+            "Wire Throughput (MB/s): 1.00\n"
+            "Latency (us): avg=1.00 min=1 p50=1 p90=1 p95=1 p99=1 p99.9=1 max=1\n";
+        std::string err;
+        CHECK(!dashboard::parse_bench_output(out, err).has_value());
+    }
+    // Non-monotonic percentiles (p99 < p50) must fail closed.
+    {
+        std::string out =
+            "Successes: 10 Failures: 0 Retries: 0\n"
+            "Wall Time (ms): 1.00\n"
+            "QPS (req/s): 1000.00\n"
+            "Wire Throughput (MB/s): 1.00\n"
+            "Latency (us): avg=1.00 min=1 p50=50 p90=40 p95=45 p99=30 p99.9=60 max=70\n";
+        std::string err;
+        CHECK(!dashboard::parse_bench_output(out, err).has_value());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -146,6 +193,7 @@ int main() {
     test_noisy_warn_lines();
     test_malformed_latency_line();
     test_non_numeric_field();
+    test_negative_hex_and_non_monotonic_rejected();
 
     if (g_failures != 0) {
         std::cerr << "test_bench_parser: " << g_failures << " check(s) failed\n";

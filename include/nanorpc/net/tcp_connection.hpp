@@ -56,6 +56,10 @@ public:
     std::any& mutable_context() noexcept { return context_; }
     const std::any& context() const noexcept { return context_; }
 
+    // Bounded per-connection buffer caps (0 disables the cap). Default: 64 MiB.
+    void set_max_input_bytes(std::size_t bytes) noexcept { max_input_bytes_ = bytes; }
+    void set_max_output_bytes(std::size_t bytes) noexcept { max_output_bytes_ = bytes; }
+
     // Internal hooks invoked by TcpServer / TcpClient on owner EventLoop
     void connect_established();
     void connect_destroyed();
@@ -95,6 +99,8 @@ private:
     CloseCallback close_cb_;
 
     bool flush_queued_{false};
+    std::size_t max_input_bytes_{64 * 1024 * 1024};
+    std::size_t max_output_bytes_{64 * 1024 * 1024};
 };
 
 }  // namespace nanorpc::net

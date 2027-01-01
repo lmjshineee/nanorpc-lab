@@ -47,8 +47,9 @@ struct BenchRow {
 
 template <typename Pool>
 BenchRow run_tiny(std::size_t threads, std::size_t tasks) {
-    Pool pool(threads);
+    // Declare shared atomics before Pool so ~Pool() joins workers before atomics unwind.
     std::atomic<std::size_t> counter{0};
+    Pool pool(threads);
 
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < tasks; ++i) {
@@ -64,15 +65,15 @@ BenchRow run_tiny(std::size_t threads, std::size_t tasks) {
 
     const double wall_ms =
         std::chrono::duration<double, std::milli>(end - start).count();
-    const double throughput = static_cast<double>(tasks) / (wall_ms / 1000.0);
+    const double throughput = wall_ms > 0.0 ? static_cast<double>(tasks) / (wall_ms / 1000.0) : 0.0;
     pool.shutdown();
     return {"", threads, "tiny", tasks, wall_ms, throughput, steals};
 }
 
 template <typename Pool>
 BenchRow run_compute(std::size_t threads, std::size_t tasks) {
-    Pool pool(threads);
     std::atomic<uint64_t> sink{0};
+    Pool pool(threads);
 
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < tasks; ++i) {
@@ -96,19 +97,19 @@ BenchRow run_compute(std::size_t threads, std::size_t tasks) {
 
     const double wall_ms =
         std::chrono::duration<double, std::milli>(end - start).count();
-    const double throughput = static_cast<double>(tasks) / (wall_ms / 1000.0);
+    const double throughput = wall_ms > 0.0 ? static_cast<double>(tasks) / (wall_ms / 1000.0) : 0.0;
     pool.shutdown();
     return {"", threads, "compute", tasks, wall_ms, throughput, steals};
 }
 
 template <typename Pool>
 BenchRow run_skewed(std::size_t threads, std::size_t base_tasks) {
-    Pool pool(threads);
     constexpr std::size_t kNestedEvery = 8;
     const std::size_t nested_count = (base_tasks + kNestedEvery - 1) / kNestedEvery;
     const std::size_t total_tasks = base_tasks + nested_count;
     std::atomic<uint64_t> sink{0};
     std::atomic<bool> nested_post_failed{false};
+    Pool pool(threads);
 
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < base_tasks; ++i) {
@@ -141,7 +142,8 @@ BenchRow run_skewed(std::size_t threads, std::size_t base_tasks) {
 
     const double wall_ms =
         std::chrono::duration<double, std::milli>(end - start).count();
-    const double throughput = static_cast<double>(total_tasks) / (wall_ms / 1000.0);
+    const double throughput =
+        wall_ms > 0.0 ? static_cast<double>(total_tasks) / (wall_ms / 1000.0) : 0.0;
     pool.shutdown();
     return {"", threads, "skewed_burst", total_tasks, wall_ms, throughput, steals};
 }

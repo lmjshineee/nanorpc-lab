@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstring>
+#include <stdexcept>
 
 namespace nanorpc::rpc {
 
@@ -38,6 +39,12 @@ std::string FrameCodec::encode(uint64_t request_id,
                                bool enable_crc) {
     const std::size_t meta_size = meta.ByteSizeLong();
     const std::size_t body_size = body.size();
+    if (meta_size > kMaxMetaSize) {
+        throw std::length_error("FrameCodec::encode meta size exceeds kMaxMetaSize");
+    }
+    if (body_size > kMaxBodySize) {
+        throw std::length_error("FrameCodec::encode body size exceeds kMaxBodySize");
+    }
     const std::size_t total_size = kHeaderSize + meta_size + body_size;
 
     std::string wire;

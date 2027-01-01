@@ -36,6 +36,15 @@ public:
                                               bool passive = false,
                                               std::string* err = nullptr);
 
+    // Non-blocking fast path: resolves UDS, wildcards, and numeric IPv4/IPv6 literals
+    // without invoking DNS. Returns true if resolution completed (either with results
+    // or a permanent input error in *err); returns false if blocking DNS is required.
+    static bool try_resolve_immediate(const std::string& host,
+                                      uint16_t port,
+                                      bool passive,
+                                      std::vector<SocketAddress>* out,
+                                      std::string* err = nullptr);
+
     int family() const noexcept { return storage_.ss_family; }
     bool is_ipv4() const noexcept { return storage_.ss_family == AF_INET; }
     bool is_ipv6() const noexcept { return storage_.ss_family == AF_INET6; }

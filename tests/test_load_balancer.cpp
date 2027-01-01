@@ -1,6 +1,8 @@
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -229,6 +231,25 @@ void test_concurrent_stress() {
     stress_test_with_handle_check(p2c, configs);
 }
 
+void test_non_finite_latency_ignored() {
+    P2CLoadBalancer lb;
+    lb.update_endpoints({
+        {"n0", "127.0.0.1", 19000, 1, true},
+        {"n1", "127.0.0.1", 19001, 1, true},
+    });
+    lb.report_start("n0");
+    lb.report_finish("n0", std::numeric_limits<double>::quiet_NaN(), true);
+    lb.report_start("n0");
+    lb.report_finish("n0", std::numeric_limits<double>::infinity(), true);
+    lb.report_start("n0");
+    lb.report_finish("n0", -50.0, true);
+
+    auto ep = lb.pick();
+    assert(ep != nullptr);
+    assert(std::isfinite(ep->ewma_latency_us.load()));
+    assert(ep->ewma_latency_us.load() > 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -237,6 +258,7 @@ int main() {
     test_p2c();
     test_p2c_skips_unhealthy_with_many_nodes();
     test_concurrent_stress();
+    test_non_finite_latency_ignored();
     std::cout << "test_load_balancer passed\n";
     return 0;
 }

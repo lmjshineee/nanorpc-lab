@@ -93,9 +93,9 @@ target_compile_definitions(nanorpc_dashboard PRIVATE
 add_dependencies(nanorpc_dashboard rpc_bench)
 
 # ---------------------------------------------------------------------------
-# 解析器单元测试（C++17，不依赖 KTUI，仅在开启面板时才注册进 ctest）
+# 解析器单元测试（C++17，不依赖 KTUI；若根工程已注册则不重复创建）
 # ---------------------------------------------------------------------------
-if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_bench_parser.cpp")
+if(NOT TARGET test_bench_parser AND EXISTS "${PROJECT_SOURCE_DIR}/tests/test_bench_parser.cpp")
     add_executable(test_bench_parser
         "${PROJECT_SOURCE_DIR}/tests/test_bench_parser.cpp"
         bench_parser.cpp

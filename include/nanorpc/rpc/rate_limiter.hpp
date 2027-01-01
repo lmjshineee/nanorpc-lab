@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 
@@ -12,8 +13,10 @@ namespace nanorpc::rpc {
 class TokenBucketLimiter {
 public:
     TokenBucketLimiter(double rate_per_sec, double burst_capacity)
-        : rate_per_sec_(rate_per_sec),
-          burst_capacity_(std::max(0.0, burst_capacity)),
+        : rate_per_sec_((std::isfinite(rate_per_sec) && rate_per_sec > 0.0) ? rate_per_sec : 0.0),
+          burst_capacity_((std::isfinite(burst_capacity) && burst_capacity > 0.0)
+                              ? burst_capacity
+                              : 0.0),
           tokens_(burst_capacity_),
           last_refill_(Clock::now()) {}
 
@@ -23,7 +26,8 @@ public:
     bool try_acquire(double tokens = 1.0) {
         std::lock_guard<std::mutex> lock(mu_);
         refill_locked(Clock::now());
-        if (tokens <= 0.0 || tokens > tokens_) {
+        if (!std::isfinite(tokens) || tokens <= 0.0 || !std::isfinite(tokens_) ||
+            tokens > tokens_) {
             rejected_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
@@ -45,10 +49,15 @@ private:
     using Clock = std::chrono::steady_clock;
 
     void refill_locked(Clock::time_point now) {
-        if (rate_per_sec_ > 0.0) {
+        if (rate_per_sec_ > 0.0 && burst_capacity_ > 0.0) {
             const double elapsed_sec = std::chrono::duration<double>(now - last_refill_).count();
-            if (elapsed_sec > 0.0) {
-                tokens_ = std::min(burst_capacity_, tokens_ + elapsed_sec * rate_per_sec_);
+            if (std::isfinite(elapsed_sec) && elapsed_sec > 0.0) {
+                const double added = elapsed_sec * rate_per_sec_;
+                if (std::isfinite(added)) {
+                    tokens_ = std::min(burst_capacity_, tokens_ + added);
+                } else {
+                    tokens_ = burst_capacity_;
+                }
             }
         }
         last_refill_ = now;
