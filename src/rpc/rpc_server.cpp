@@ -356,9 +356,51 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn,
         return;
     }
 
-    // Store completed result BEFORE honoring drop_response_for_test so a dropped
-    // wire response on attempt 1 is still served from cache on attempt 2.
-    if (cache_eligible && !is_non_cacheable_error(result_code)) {
+    std::string encoded_resp;
+    bool metadata_encodable = true;
+    if (!handler_failed) {
+        RpcMeta resp_meta;
+        resp_meta.set_msg_type(MSG_RESPONSE);
+        resp_meta.set_error_code(ERR_OK);
+        resp_meta.set_attempt(frame.meta.attempt());
+        if (!resp_trace_id.empty()) {
+            resp_meta.set_trace_id(resp_trace_id);
+        }
+        if (!resp_headers.empty()) {
+            auto* hdrs = resp_meta.mutable_headers();
+            for (const auto& kv : resp_headers) {
+                (*hdrs)[kv.first] = kv.second;
+            }
+        }
+        try {
+            encoded_resp =
+                FrameCodec::encode(frame.request_id, resp_meta, resp_body, opts_.enable_crc);
+        } catch (const std::exception& e) {
+            send_error_response(conn, frame.request_id, ERR_INTERNAL, e.what(), resp_trace_id);
+            return;
+        }
+    } else if (cache_eligible && !is_non_cacheable_error(result_code)) {
+        RpcMeta check_meta;
+        check_meta.set_msg_type(MSG_RESPONSE);
+        check_meta.set_error_code(result_code);
+        check_meta.set_error_text(result_text);
+        check_meta.set_attempt(frame.meta.attempt());
+        if (!resp_trace_id.empty()) {
+            check_meta.set_trace_id(resp_trace_id);
+        }
+        if (!resp_headers.empty()) {
+            auto* hdrs = check_meta.mutable_headers();
+            for (const auto& kv : resp_headers) {
+                (*hdrs)[kv.first] = kv.second;
+            }
+        }
+        metadata_encodable = (check_meta.ByteSizeLong() <= FrameCodec::kMaxMetaSize);
+    }
+
+    // Store completed result AFTER validating frame encoding and BEFORE honoring
+    // drop_response_for_test so a dropped wire response on attempt 1 is served from
+    // cache on attempt 2, while unencodable metadata is never cached.
+    if (cache_eligible && metadata_encodable && !is_non_cacheable_error(result_code)) {
         CachedRpcResult result;
         result.error_code = static_cast<int32_t>(result_code);
         result.error_text = result_text;
@@ -382,25 +424,7 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn,
         return;
     }
 
-    RpcMeta resp_meta;
-    resp_meta.set_msg_type(MSG_RESPONSE);
-    resp_meta.set_error_code(ERR_OK);
-    resp_meta.set_attempt(frame.meta.attempt());
-    if (!resp_trace_id.empty()) {
-        resp_meta.set_trace_id(resp_trace_id);
-    }
-    if (!resp_headers.empty()) {
-        auto* hdrs = resp_meta.mutable_headers();
-        for (const auto& kv : resp_headers) {
-            (*hdrs)[kv.first] = kv.second;
-        }
-    }
-
-    try {
-        conn->send(FrameCodec::encode(frame.request_id, resp_meta, resp_body, opts_.enable_crc));
-    } catch (const std::exception& e) {
-        send_error_response(conn, frame.request_id, ERR_INTERNAL, e.what(), resp_trace_id);
-    }
+    conn->send(std::move(encoded_resp));
 }
 
 void RpcServer::send_error_response(const net::TcpConnectionPtr& conn,
@@ -454,10 +478,14 @@ void RpcServer::send_cached_response(const net::TcpConnectionPtr& conn,
             (*hdrs)[kv.first] = kv.second;
         }
     }
-    if (cached.error_code == static_cast<int32_t>(ERR_OK)) {
-        conn->send(FrameCodec::encode(req_id, resp_meta, cached.payload, opts_.enable_crc));
-    } else {
-        conn->send(FrameCodec::encode(req_id, resp_meta, "", opts_.enable_crc));
+    try {
+        if (cached.error_code == static_cast<int32_t>(ERR_OK)) {
+            conn->send(FrameCodec::encode(req_id, resp_meta, cached.payload, opts_.enable_crc));
+        } else {
+            conn->send(FrameCodec::encode(req_id, resp_meta, "", opts_.enable_crc));
+        }
+    } catch (const std::exception& e) {
+        send_error_response(conn, req_id, ERR_INTERNAL, e.what(), tid);
     }
 }
 

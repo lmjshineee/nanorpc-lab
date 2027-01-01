@@ -75,6 +75,12 @@ public:
     void set_idempotent(bool val) noexcept { idempotent_ = val; }
     bool idempotent() const noexcept { return idempotent_; }
 
+    // Opt-in hedged / backup request delay for BalancedRpcChannel (idempotent calls only).
+    // When > 0, a backup request is fired to a distinct healthy backend if the primary leg
+    // has not completed within this delay; the winning leg actively cancels the slower leg.
+    void set_backup_request_ms(uint32_t ms) noexcept { backup_request_ms_ = ms; }
+    uint32_t backup_request_ms() const noexcept { return backup_request_ms_; }
+
     // Distributed tracing and request/response metadata headers.
     static std::string generate_trace_id();
 
@@ -132,6 +138,7 @@ private:
     uint32_t max_retries_{0};
     uint32_t retry_backoff_ms_{30};
     bool idempotent_{true};
+    uint32_t backup_request_ms_{0};
 
     uint64_t request_id_{0};
     uint32_t attempts_used_{0};

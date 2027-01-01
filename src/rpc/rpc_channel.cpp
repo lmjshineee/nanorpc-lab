@@ -173,33 +173,52 @@ NanoRpcChannel::~NanoRpcChannel() {
 }
 
 void NanoRpcChannel::shutdown() {
-    std::lock_guard<std::mutex> shutdown_lock(shutdown_mtx_);
-    if (stopped_.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (gate_) {
-        gate_->close_and_drain();
-    }
-    if (!owns_pool_ && pool_) {
-        pool_->set_frame_callback({});
-    }
-
-    // Fail any remaining in-flight calls cleanly so callers never hang.
     std::vector<std::shared_ptr<CallContext>> remaining;
-    for (auto& shard : shards_) {
-        std::lock_guard<std::mutex> lock(shard.mtx);
-        for (auto& kv : shard.map) {
-            remaining.push_back(std::move(kv.second));
+    {
+        std::lock_guard<std::mutex> shutdown_lock(shutdown_mtx_);
+        if (stopped_.exchange(true, std::memory_order_acq_rel)) {
+            return;
         }
-        shard.map.clear();
+
+        if (gate_) {
+            gate_->close_and_drain();
+        }
+        if (!owns_pool_ && pool_) {
+            pool_->set_frame_callback({});
+        }
+
+        // Extract remaining in-flight calls and cancel their timers while loops are alive.
+        for (auto& shard : shards_) {
+            std::lock_guard<std::mutex> lock(shard.mtx);
+            for (auto& kv : shard.map) {
+                remaining.push_back(std::move(kv.second));
+            }
+            shard.map.clear();
+        }
+        for (auto& ctx : remaining) {
+            net::TimerId tid = 0;
+            net::EventLoop* timer_loop = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(ctx->mtx);
+                tid = ctx->timer_id;
+                ctx->timer_id = 0;
+                timer_loop = ctx->timer_loop;
+                ctx->timer_loop = nullptr;
+            }
+            if (tid != 0 && timer_loop) {
+                timer_loop->cancel_timer(tid);
+            }
+        }
+
+        if (owns_pool_ && pool_) {
+            pool_->stop();
+        }
     }
+
+    // Invoke user completion callbacks AFTER releasing shutdown_mtx_ so callbacks
+    // that re-enter shutdown() never deadlock.
     for (auto& ctx : remaining) {
         fail_call(ctx, ERR_NETWORK, "NanoRpcChannel shutting down");
-    }
-
-    if (owns_pool_ && pool_) {
-        pool_->stop();
     }
 }
 
@@ -222,11 +241,35 @@ void NanoRpcChannel::invoke_client_interceptors(
         terminal(done);
         return;
     }
-    interceptors[idx]->intercept(
-        ictx, done,
-        [this, &interceptors, idx, &ictx, &terminal](google::protobuf::Closure* next_done) {
-            invoke_client_interceptors(interceptors, idx + 1, ictx, next_done, terminal);
-        });
+    bool forwarded = false;
+    auto handle_exception = [&](const std::string& msg) {
+        if (forwarded) {
+            return;
+        }
+        if (ictx.controller) {
+            if (!ictx.controller->Failed()) {
+                ictx.controller->set_error(ERR_INTERNAL, msg);
+            }
+        } else if (ictx.raw_controller && !ictx.raw_controller->Failed()) {
+            ictx.raw_controller->SetFailed(msg);
+        }
+        if (done) {
+            done->Run();
+        }
+    };
+    try {
+        interceptors[idx]->intercept(
+            ictx, done,
+            [this, &interceptors, idx, &ictx, &terminal, &forwarded](
+                google::protobuf::Closure* next_done) {
+                forwarded = true;
+                invoke_client_interceptors(interceptors, idx + 1, ictx, next_done, terminal);
+            });
+    } catch (const std::exception& e) {
+        handle_exception(std::string("Unhandled client interceptor exception: ") + e.what());
+    } catch (...) {
+        handle_exception("Unhandled non-standard client interceptor exception");
+    }
 }
 
 void NanoRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,

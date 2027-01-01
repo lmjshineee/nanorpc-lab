@@ -217,19 +217,12 @@ void TcpClient::start_connect_in_loop() {
                 });
         });
     if (!posted) {
-        // Fallback if resolver pool is full/stopped: resolve inline rather than hanging.
+        // Never block the Reactor EventLoop on synchronous getaddrinfo() when the
+        // resolver pool is saturated; defer asynchronously via the reconnect timer.
         resolving_ = false;
-        resolved_addrs_ =
-            SocketAddress::resolve(server_ip_, server_port_, /*passive=*/false, &resolve_err);
-        addr_idx_ = 0;
-        if (resolved_addrs_.empty()) {
-            LOG_ERROR("TcpClient [%s] failed to resolve %s:%u: %s",
-                      name_.c_str(), server_ip_.c_str(), static_cast<unsigned>(server_port_),
-                      resolve_err.c_str());
-            schedule_reconnect();
-            return;
-        }
-        try_connect_next_in_loop();
+        LOG_WARN("TcpClient [%s] DNS resolver pool saturated for %s:%u, scheduling async retry",
+                 name_.c_str(), server_ip_.c_str(), static_cast<unsigned>(server_port_));
+        schedule_reconnect();
     }
 }
 
