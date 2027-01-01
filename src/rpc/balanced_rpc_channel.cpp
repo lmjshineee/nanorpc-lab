@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -21,6 +22,11 @@ int64_t steady_now_ms() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+bool is_circuit_breaker_fault(ErrorCode code) noexcept {
+    return code == ERR_NETWORK || code == ERR_TIMEOUT || code == ERR_INTERNAL ||
+           code == ERR_RATE_LIMITED;
 }
 
 // Self-deleting closure so per-attempt completion state stays alive until the
@@ -47,6 +53,7 @@ struct BalancedRpcChannel::EndpointState {
     std::string host;
     uint16_t port{0};
     std::shared_ptr<NanoRpcChannel> channel;
+    std::unique_ptr<CircuitBreaker> circuit_breaker;
 
     // Non-blocking shared dispatch gate: concurrent CallMethod calls increment
     // active_dispatches without serializing against each other, while
@@ -65,7 +72,13 @@ struct BalancedRpcChannel::EndpointState {
 struct BalancedRpcChannel::AttemptInfo {
     std::shared_ptr<EndpointState> ep;
     std::shared_ptr<NanoRpcController> ctrl;
+    // Non-null only when hedging is enabled for this call so concurrent legs
+    // never race on the caller's response Message.
+    std::unique_ptr<google::protobuf::Message> scratch_response;
     std::chrono::steady_clock::time_point start_tp;
+    uint64_t probe_epoch{0};
+    bool is_hedge{false};
+    std::atomic<bool> canceled_by_hedge{false};
     std::atomic<bool> finished{false};
 
     // Defers synchronous inline completions from inner NanoRpcChannel::CallMethod
@@ -93,37 +106,67 @@ struct BalancedRpcChannel::BalancedCall final
     uint32_t max_retries{0};
     uint32_t backoff_ms{30};
     bool idempotent{true};
+    uint32_t backup_request_ms{0};
+    bool hedging_enabled{false};
+    // Owned clones populated only when hedging_enabled == true so concurrent or
+    // late-firing hedge timers never dereference caller stack Request/Response.
+    std::unique_ptr<google::protobuf::Message> request_copy;
+    std::unique_ptr<google::protobuf::Message> response_prototype;
     std::string trace_id;
     NanoRpcController::HeaderMap request_headers;
 
     std::chrono::steady_clock::time_point start_tp;
 
+    std::atomic<bool> completed_fast{false};
+    std::atomic<bool> canceled_flag{false};
+
     std::mutex mtx;
     uint32_t attempts{0};
+    uint32_t pending_legs{0};
+    uint32_t hedges_fired{0};
+    uint32_t primary_gen{0};
     uint64_t first_req_id{0};
     std::string last_endpoint;
     std::vector<std::string> failed_endpoints;
     std::string response_trace_id;
     NanoRpcController::HeaderMap response_headers;
-    std::shared_ptr<NanoRpcController> active_attempt_ctrl;
+    std::vector<std::shared_ptr<AttemptInfo>> active_attempts;
     bool completed{false};
 
     std::mutex wait_mtx;
     std::condition_variable wait_cv;
     bool wait_done{false};
 
-    bool is_canceled() const noexcept {
+    // Must ONLY be called while holding `mtx` and when `!completed` (or checks atomic flag).
+    bool is_canceled_locked() const noexcept {
+        if (canceled_flag.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (completed) {
+            return false;
+        }
         return (ctrl && ctrl->IsCanceled()) || (raw_ctrl && raw_ctrl->IsCanceled());
     }
 
     void on_cancel() override {
-        std::shared_ptr<NanoRpcController> inner;
+        canceled_flag.store(true, std::memory_order_release);
+        std::vector<std::shared_ptr<NanoRpcController>> inners;
         {
             std::lock_guard<std::mutex> lock(mtx);
-            inner = active_attempt_ctrl;
+            if (completed) {
+                return;
+            }
+            inners.reserve(active_attempts.size());
+            for (const auto& a : active_attempts) {
+                if (a && a->ctrl) {
+                    inners.push_back(a->ctrl);
+                }
+            }
         }
-        if (inner) {
-            inner->StartCancel();
+        if (!inners.empty()) {
+            for (auto& inner : inners) {
+                inner->StartCancel();
+            }
         } else {
             BalancedRpcChannel::finalize_call(
                 shared_from_this(), ERR_INTERNAL, "RPC canceled");
@@ -163,6 +206,14 @@ BalancedRpcChannel::BalancedRpcChannel(std::shared_ptr<LoadBalancer> balancer,
     if (!lb_) {
         lb_ = std::make_shared<RoundRobinBalancer>();
     }
+    if (!std::isfinite(opts_.hedge_budget_ratio) || opts_.hedge_budget_ratio < 0.0) {
+        opts_.hedge_budget_ratio = 0.10;
+    }
+    if (!std::isfinite(opts_.hedge_budget_max_tokens) || opts_.hedge_budget_max_tokens < 0.0) {
+        opts_.hedge_budget_max_tokens = 10.0;
+    }
+    hedge_tokens_ = opts_.hedge_budget_max_tokens;
+
     update_endpoints(endpoints);
 
     scheduler_ = std::make_shared<SchedulerState>();
@@ -261,6 +312,9 @@ void BalancedRpcChannel::update_endpoints(const std::vector<EndpointConfig>& con
                 state->consecutive_failures.store(0, std::memory_order_relaxed);
                 state->ejected.store(false, std::memory_order_relaxed);
                 state->ejected_at_ms.store(0, std::memory_order_relaxed);
+                if (state->circuit_breaker) {
+                    state->circuit_breaker->reset();
+                }
             } else {
                 state = std::make_shared<EndpointState>();
                 state->id = cfg.id;
@@ -268,6 +322,10 @@ void BalancedRpcChannel::update_endpoints(const std::vector<EndpointConfig>& con
                 state->port = cfg.port;
                 state->channel =
                     std::make_shared<NanoRpcChannel>(cfg.host, cfg.port, opts_.pool_opts);
+                if (opts_.circuit_breaker.enabled) {
+                    state->circuit_breaker =
+                        std::make_unique<CircuitBreaker>(opts_.circuit_breaker);
+                }
             }
             next[cfg.id] = std::move(state);
         }
@@ -341,7 +399,39 @@ void BalancedRpcChannel::shutdown() {
     }
 }
 
+std::optional<CircuitState> BalancedRpcChannel::circuit_state(
+    const std::string& endpoint_id) const {
+    std::lock_guard<std::mutex> lock(map_mtx_);
+    auto it = channels_.find(endpoint_id);
+    if (it == channels_.end() || !it->second || !it->second->circuit_breaker) {
+        return std::nullopt;
+    }
+    return it->second->circuit_breaker->state();
+}
+
+std::optional<CircuitBreakerMetrics> BalancedRpcChannel::circuit_metrics(
+    const std::string& endpoint_id) const {
+    std::lock_guard<std::mutex> lock(map_mtx_);
+    auto it = channels_.find(endpoint_id);
+    if (it == channels_.end() || !it->second || !it->second->circuit_breaker) {
+        return std::nullopt;
+    }
+    return it->second->circuit_breaker->snapshot();
+}
+
 void BalancedRpcChannel::recover_ejected_endpoints() {
+    if (opts_.circuit_breaker.enabled) {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(map_mtx_);
+        for (auto& kv : channels_) {
+            auto& ep = kv.second;
+            if (ep->circuit_breaker && ep->circuit_breaker->is_open_expired(now)) {
+                lb_->set_healthy(ep->id, true);
+            }
+        }
+        return;
+    }
+
     if (opts_.unhealthy_failure_threshold == 0) {
         return;
     }
@@ -366,50 +456,141 @@ void BalancedRpcChannel::recover_ejected_endpoints() {
     }
 }
 
-std::shared_ptr<Endpoint> BalancedRpcChannel::pick_endpoint(
-    const std::vector<std::string>& avoid_ids,
-    const std::string& prefer_id) {
+bool BalancedRpcChannel::select_endpoint(const std::vector<std::string>& avoid_ids,
+                                         const std::string& prefer_id,
+                                         bool strict_avoid,
+                                         std::shared_ptr<EndpointState>* out_ep,
+                                         uint64_t* out_probe_epoch) {
     recover_ejected_endpoints();
+    *out_ep = nullptr;
+    *out_probe_epoch = 0;
+
+    auto lookup_state = [this](const std::string& id) -> std::shared_ptr<EndpointState> {
+        std::lock_guard<std::mutex> lock(map_mtx_);
+        auto it = channels_.find(id);
+        return (it != channels_.end()) ? it->second : nullptr;
+    };
+
+    const auto now = std::chrono::steady_clock::now();
+    auto try_admit = [this, now](const std::shared_ptr<EndpointState>& st,
+                                 uint64_t* epoch) -> bool {
+        if (!st || !st->channel) {
+            return false;
+        }
+        *epoch = 0;
+        if (!st->circuit_breaker) {
+            return true;
+        }
+        if (st->circuit_breaker->allow_request(epoch, now)) {
+            return true;
+        }
+        if (st->circuit_breaker->state(now) == CircuitState::kOpen) {
+            lb_->set_healthy(st->id, false);
+        }
+        return false;
+    };
 
     if (!prefer_id.empty()) {
-        std::shared_ptr<Endpoint> first;
+        std::shared_ptr<EndpointState> fallback;
         for (int i = 0; i < kMaxPickProbes; ++i) {
             auto ep = lb_->pick();
             if (!ep) {
-                return first;
+                break;
             }
-            if (!first) {
-                first = ep;
+            auto st = lookup_state(ep->id);
+            if (!st || !st->channel) {
+                continue;
             }
             if (ep->id == prefer_id) {
-                return ep;
+                uint64_t epoch = 0;
+                if (try_admit(st, &epoch)) {
+                    *out_ep = std::move(st);
+                    *out_probe_epoch = epoch;
+                    return true;
+                }
+                continue;
+            }
+            if (!fallback) {
+                fallback = std::move(st);
             }
         }
-        return first;
-    }
-
-    if (avoid_ids.empty()) {
-        return lb_->pick();
+        if (fallback) {
+            uint64_t epoch = 0;
+            if (try_admit(fallback, &epoch)) {
+                *out_ep = std::move(fallback);
+                *out_probe_epoch = epoch;
+                return true;
+            }
+        }
+        return false;
     }
 
     auto is_avoided = [&avoid_ids](const std::string& id) {
         return std::find(avoid_ids.begin(), avoid_ids.end(), id) != avoid_ids.end();
     };
 
-    std::shared_ptr<Endpoint> fallback;
+    std::shared_ptr<EndpointState> fallback;
     for (int i = 0; i < kMaxPickProbes; ++i) {
         auto ep = lb_->pick();
         if (!ep) {
-            return nullptr;
+            break;
         }
-        if (!is_avoided(ep->id)) {
-            return ep;
+        auto st = lookup_state(ep->id);
+        if (!st || !st->channel) {
+            continue;
         }
-        if (!fallback) {
-            fallback = ep;
+        if (avoid_ids.empty() || !is_avoided(ep->id)) {
+            uint64_t epoch = 0;
+            if (try_admit(st, &epoch)) {
+                *out_ep = std::move(st);
+                *out_probe_epoch = epoch;
+                return true;
+            }
+            continue;
+        }
+        if (!strict_avoid && !fallback) {
+            fallback = std::move(st);
         }
     }
-    return fallback;
+
+    if (!strict_avoid && fallback) {
+        uint64_t epoch = 0;
+        if (try_admit(fallback, &epoch)) {
+            *out_ep = std::move(fallback);
+            *out_probe_epoch = epoch;
+            return true;
+        }
+    }
+    return false;
+}
+
+void BalancedRpcChannel::credit_hedge_budget() {
+    if (opts_.hedge_budget_max_tokens <= 0.0 || opts_.hedge_budget_ratio <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(hedge_budget_mtx_);
+    hedge_tokens_ = std::min(opts_.hedge_budget_max_tokens,
+                             hedge_tokens_ + opts_.hedge_budget_ratio);
+}
+
+bool BalancedRpcChannel::consume_hedge_budget() {
+    if (opts_.hedge_budget_max_tokens <= 0.0) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(hedge_budget_mtx_);
+    if (hedge_tokens_ >= 1.0) {
+        hedge_tokens_ -= 1.0;
+        return true;
+    }
+    return false;
+}
+
+void BalancedRpcChannel::refund_hedge_budget() {
+    if (opts_.hedge_budget_max_tokens <= 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(hedge_budget_mtx_);
+    hedge_tokens_ = std::min(opts_.hedge_budget_max_tokens, hedge_tokens_ + 1.0);
 }
 
 void BalancedRpcChannel::add_interceptor(std::shared_ptr<ClientInterceptor> interceptor) {
@@ -431,61 +612,119 @@ void BalancedRpcChannel::invoke_client_interceptors(
         terminal(done);
         return;
     }
-    interceptors[idx]->intercept(
-        ictx, done,
-        [this, &interceptors, idx, &ictx, &terminal](google::protobuf::Closure* next_done) {
-            invoke_client_interceptors(interceptors, idx + 1, ictx, next_done, terminal);
-        });
+    bool forwarded = false;
+    auto handle_exception = [&](const std::string& msg) {
+        if (forwarded) {
+            return;
+        }
+        if (ictx.controller) {
+            if (!ictx.controller->Failed()) {
+                ictx.controller->set_error(ERR_INTERNAL, msg);
+            }
+        } else if (ictx.raw_controller && !ictx.raw_controller->Failed()) {
+            ictx.raw_controller->SetFailed(msg);
+        }
+        if (done) {
+            done->Run();
+        }
+    };
+    try {
+        interceptors[idx]->intercept(
+            ictx, done,
+            [this, &interceptors, idx, &ictx, &terminal, &forwarded](
+                google::protobuf::Closure* next_done) {
+                forwarded = true;
+                invoke_client_interceptors(interceptors, idx + 1, ictx, next_done, terminal);
+            });
+    } catch (const std::exception& e) {
+        handle_exception(std::string("Unhandled client interceptor exception: ") + e.what());
+    } catch (...) {
+        handle_exception("Unhandled non-standard client interceptor exception");
+    }
 }
 
-void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& call) {
-    if (stopped_.load(std::memory_order_acquire)) {
-        finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
+void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& call,
+                                          bool is_hedge,
+                                          uint32_t expected_primary_gen) {
+    if (call->completed_fast.load(std::memory_order_acquire)) {
         return;
     }
-    if (call->is_canceled()) {
-        finalize_call(call, ERR_INTERNAL, "RPC canceled");
+    if (stopped_.load(std::memory_order_acquire)) {
+        if (!is_hedge) {
+            finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
+        }
         return;
     }
     if (call->deadline.has_value() && remaining_ms_until(*call->deadline) == 0) {
-        finalize_call(call, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded before attempt");
+        if (!is_hedge) {
+            finalize_call(call, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded before attempt");
+        }
         return;
     }
+
+    std::vector<std::string> avoid_ids;
+    std::string prefer_id;
+    bool canceled = false;
     {
         std::lock_guard<std::mutex> lock(call->mtx);
         if (call->completed) {
             return;
         }
-    }
-
-    std::vector<std::string> avoid_ids;
-    std::string prefer_id;
-    {
-        std::lock_guard<std::mutex> lock(call->mtx);
-        if (opts_.enable_failover) {
+        if (call->is_canceled_locked()) {
+            canceled = true;
+        } else if (is_hedge) {
+            if (call->hedges_fired >= opts_.max_hedged_attempts || call->pending_legs == 0 ||
+                call->primary_gen != expected_primary_gen) {
+                return;
+            }
+            avoid_ids = call->failed_endpoints;
+            for (const auto& active : call->active_attempts) {
+                if (active && active->ep &&
+                    std::find(avoid_ids.begin(), avoid_ids.end(), active->ep->id) ==
+                        avoid_ids.end()) {
+                    avoid_ids.push_back(active->ep->id);
+                }
+            }
+        } else if (opts_.enable_failover) {
             avoid_ids = call->failed_endpoints;
         } else {
             prefer_id = call->last_endpoint;
         }
     }
-
-    std::shared_ptr<Endpoint> picked;
-    std::shared_ptr<EndpointState> ep_state;
-    for (int round = 0; round < 4; ++round) {
-        picked = pick_endpoint(avoid_ids, prefer_id);
-        if (!picked) {
-            break;
+    if (canceled) {
+        if (!is_hedge) {
+            finalize_call(call, ERR_INTERNAL, "RPC canceled");
         }
-        std::lock_guard<std::mutex> lock(map_mtx_);
-        auto it = channels_.find(picked->id);
-        if (it != channels_.end()) {
-            ep_state = it->second;
-            break;
-        }
-    }
-    if (!picked || !ep_state || !ep_state->channel) {
-        finalize_call(call, ERR_NETWORK, "No healthy RPC endpoint available");
         return;
+    }
+
+    std::shared_ptr<EndpointState> ep_state;
+    uint64_t probe_epoch = 0;
+    if (!select_endpoint(avoid_ids, prefer_id, /*strict_avoid=*/is_hedge,
+                         &ep_state, &probe_epoch)) {
+        if (!is_hedge) {
+            const std::string msg =
+                opts_.circuit_breaker.enabled
+                    ? "No healthy RPC endpoint available (circuit open or exhausted)"
+                    : "No healthy RPC endpoint available";
+            finalize_call(call, ERR_NETWORK, msg);
+        }
+        return;
+    }
+
+    auto release_probe_if_needed = [&] {
+        if (probe_epoch != 0 && ep_state && ep_state->circuit_breaker) {
+            ep_state->circuit_breaker->release_probe(probe_epoch);
+            probe_epoch = 0;
+        }
+    };
+
+    if (is_hedge) {
+        if (!consume_hedge_budget()) {
+            release_probe_if_needed();
+            hedged_requests_throttled_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
 
     bool gate_rejected = false;
@@ -499,26 +738,44 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
         }
     }
     if (gate_rejected) {
-        // Release ep_state->gate_mtx before running user completion callbacks to avoid self-deadlock.
-        finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
+        release_probe_if_needed();
+        if (is_hedge) {
+            refund_hedge_budget();
+        } else {
+            // Release ep_state->gate_mtx before running user completion callbacks.
+            finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
+        }
         return;
     }
+
+    auto release_gate = [&] {
+        std::lock_guard<std::mutex> lock(ep_state->gate_mtx);
+        --ep_state->active_dispatches;
+        if (ep_state->active_dispatches == 0 && ep_state->shutting_down) {
+            ep_state->gate_cv.notify_all();
+        }
+    };
 
     auto attempt = std::make_shared<AttemptInfo>();
     attempt->ep = ep_state;
     attempt->ctrl = std::make_shared<NanoRpcController>();
+    attempt->probe_epoch = probe_epoch;
+    attempt->is_hedge = is_hedge;
+    if (call->hedging_enabled && call->response_prototype) {
+        attempt->scratch_response.reset(call->response_prototype->New());
+    }
+
     uint32_t attempt_timeout_ms = call->timeout_ms;
     if (call->deadline.has_value()) {
         const uint64_t rem = remaining_ms_until(*call->deadline);
         if (rem == 0) {
-            {
-                std::lock_guard<std::mutex> lock(ep_state->gate_mtx);
-                --ep_state->active_dispatches;
-                if (ep_state->active_dispatches == 0 && ep_state->shutting_down) {
-                    ep_state->gate_cv.notify_all();
-                }
+            release_probe_if_needed();
+            release_gate();
+            if (is_hedge) {
+                refund_hedge_budget();
+            } else {
+                finalize_call(call, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded before attempt");
             }
-            finalize_call(call, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded before attempt");
             return;
         }
         attempt->ctrl->set_deadline(*call->deadline);
@@ -531,7 +788,7 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
         attempt->ctrl->set_timeout_ms(attempt_timeout_ms);
     }
     // Inner retries are always disabled so BalancedRpcChannel retains
-    // control for latency/failure reporting and backend failover.
+    // control for latency/failure reporting, circuit breaking, and backend failover.
     attempt->ctrl->set_max_retries(0);
     attempt->ctrl->set_retry_backoff_ms(call->backoff_ms);
     attempt->ctrl->set_idempotent(call->idempotent);
@@ -546,32 +803,66 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
     attempt->start_tp = std::chrono::steady_clock::now();
 
     bool aborted = false;
+    bool already_completed = false;
+    bool should_schedule_hedge = false;
+    uint32_t hedge_gen = 0;
     {
         std::lock_guard<std::mutex> lock(call->mtx);
-        if (call->completed || call->is_canceled()) {
+        if (call->completed) {
+            aborted = true;
+            already_completed = true;
+        } else if (call->is_canceled_locked()) {
+            aborted = true;
+        } else if (is_hedge &&
+                   (call->hedges_fired >= opts_.max_hedged_attempts || call->pending_legs == 0 ||
+                    call->primary_gen != expected_primary_gen)) {
             aborted = true;
         } else {
-            call->active_attempt_ctrl = attempt->ctrl;
+            call->active_attempts.push_back(attempt);
+            ++call->pending_legs;
+            if (is_hedge) {
+                ++call->hedges_fired;
+            } else {
+                hedge_gen = ++call->primary_gen;
+                if (call->hedging_enabled && call->hedges_fired < opts_.max_hedged_attempts) {
+                    should_schedule_hedge = true;
+                }
+            }
         }
     }
     if (aborted) {
-        {
-            std::lock_guard<std::mutex> lock(ep_state->gate_mtx);
-            --ep_state->active_dispatches;
-            if (ep_state->active_dispatches == 0 && ep_state->shutting_down) {
-                ep_state->gate_cv.notify_all();
-            }
+        release_probe_if_needed();
+        release_gate();
+        if (is_hedge) {
+            refund_hedge_budget();
+        } else if (!already_completed) {
+            finalize_call(call, ERR_INTERNAL, "RPC canceled");
         }
-        finalize_call(call, ERR_INTERNAL, "RPC canceled");
         return;
     }
+
+    if (is_hedge) {
+        hedged_requests_sent_.fetch_add(1, std::memory_order_relaxed);
+    } else if (should_schedule_hedge) {
+        const bool within_deadline =
+            !call->deadline.has_value() ||
+            deadline_after_ms(call->backup_request_ms, attempt->start_tp) < *call->deadline;
+        if (within_deadline) {
+            schedule_hedge(call, call->backup_request_ms, hedge_gen);
+        }
+    }
+
+    const google::protobuf::Message* target_req =
+        call->request_copy ? call->request_copy.get() : call->request;
+    google::protobuf::Message* target_resp =
+        attempt->scratch_response ? attempt->scratch_response.get() : call->response;
 
     lb_->report_start(ep_state->id);
     ep_state->channel->CallMethod(
         call->method,
         attempt->ctrl.get(),
-        call->request,
-        call->response,
+        target_req,
+        target_resp,
         new AttemptDoneClosure([this, call, attempt] {
             bool deferred = false;
             {
@@ -593,13 +884,7 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
         run_inline_completion = attempt->completed_inline;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(ep_state->gate_mtx);
-        --ep_state->active_dispatches;
-        if (ep_state->active_dispatches == 0 && ep_state->shutting_down) {
-            ep_state->gate_cv.notify_all();
-        }
-    }
+    release_gate();
 
     if (run_inline_completion) {
         on_attempt_done(call, attempt);
@@ -630,40 +915,162 @@ void BalancedRpcChannel::on_attempt_done(const std::shared_ptr<BalancedCall>& ca
     const auto now = std::chrono::steady_clock::now();
     const double latency_us =
         std::chrono::duration<double, std::micro>(now - attempt->start_tp).count();
+    const uint64_t latency_us_u64 = static_cast<uint64_t>(std::max(0.0, latency_us));
     const ErrorCode code = attempt->ctrl->error_code();
     const std::string text = attempt->ctrl->ErrorText();
     const uint64_t req_id = attempt->ctrl->request_id();
     const bool ok = (code == ERR_OK);
+    const bool canceled_by_hedge = attempt->canceled_by_hedge.load(std::memory_order_acquire);
     const std::string ep_id = attempt->ep->id;
 
+    // Report load-balancer stats & circuit-breaker / health state first.
+    // Never dereference call->ctrl here (call may already have completed).
+    const bool call_canceled_fast = call->canceled_flag.load(std::memory_order_acquire);
+    lb_->report_finish(ep_id, latency_us, ok || canceled_by_hedge);
+
+    if (attempt->ep->circuit_breaker) {
+        if (canceled_by_hedge || call_canceled_fast ||
+            (!ok && !is_circuit_breaker_fault(code))) {
+            attempt->ep->circuit_breaker->release_probe(attempt->probe_epoch);
+        } else {
+            const CircuitState next_state = attempt->ep->circuit_breaker->record_result(
+                ok, latency_us_u64, attempt->probe_epoch, now);
+            if (next_state == CircuitState::kOpen) {
+                lb_->set_healthy(ep_id, false);
+            } else if (next_state == CircuitState::kClosed) {
+                lb_->set_healthy(ep_id, true);
+            }
+        }
+    } else if (ok) {
+        attempt->ep->consecutive_failures.store(0, std::memory_order_relaxed);
+    } else if (!canceled_by_hedge && (code == ERR_NETWORK || code == ERR_TIMEOUT)) {
+        record_failure(attempt->ep);
+    }
+
+    // Coordinate completion across primary and any concurrent hedged legs.
+    bool won_call = false;
+    bool cancel_and_finish = false;
+    bool deadline_and_finish = false;
+    bool wait_for_other_legs = false;
     uint32_t attempts_now = 0;
+    uint64_t first_req_id = 0;
+    std::string resp_trace_id;
+    NanoRpcController::HeaderMap resp_headers;
+    std::vector<std::shared_ptr<AttemptInfo>> losers;
+
     {
         std::lock_guard<std::mutex> lock(call->mtx);
+        auto it = std::find(call->active_attempts.begin(), call->active_attempts.end(), attempt);
+        if (it != call->active_attempts.end()) {
+            call->active_attempts.erase(it);
+        }
+        if (call->pending_legs > 0) {
+            --call->pending_legs;
+        }
         if (call->first_req_id == 0 && req_id != 0) {
             call->first_req_id = req_id;
         }
         call->attempts += 1;
         attempts_now = call->attempts;
-        call->last_endpoint = ep_id;
-        call->response_trace_id = attempt->ctrl->trace_id();
-        call->response_headers = attempt->ctrl->response_headers();
-        if (call->active_attempt_ctrl == attempt->ctrl) {
-            call->active_attempt_ctrl.reset();
+
+        if (call->completed) {
+            return;
         }
-        if (!ok) {
+
+        if (ok) {
+            call->completed = true;
+            call->completed_fast.store(true, std::memory_order_release);
+            won_call = true;
+            call->last_endpoint = ep_id;
+            if (attempt->scratch_response && call->response) {
+                call->response->CopyFrom(*attempt->scratch_response);
+            }
+            first_req_id = call->first_req_id;
+            resp_trace_id = attempt->ctrl->trace_id();
+            resp_headers = attempt->ctrl->response_headers();
+            losers = std::move(call->active_attempts);
+            call->active_attempts.clear();
+        } else {
             if (std::find(call->failed_endpoints.begin(),
                           call->failed_endpoints.end(),
                           ep_id) == call->failed_endpoints.end()) {
                 call->failed_endpoints.push_back(ep_id);
             }
+            if (call->is_canceled_locked()) {
+                if (call->hedging_enabled || call->pending_legs == 0) {
+                    call->completed = true;
+                    call->completed_fast.store(true, std::memory_order_release);
+                    cancel_and_finish = true;
+                    first_req_id = call->first_req_id;
+                    resp_trace_id = attempt->ctrl->trace_id();
+                    resp_headers = attempt->ctrl->response_headers();
+                    losers = std::move(call->active_attempts);
+                    call->active_attempts.clear();
+                } else {
+                    wait_for_other_legs = true;
+                }
+            } else if (code == ERR_DEADLINE_EXCEEDED &&
+                       call->deadline.has_value() &&
+                       remaining_ms_until(*call->deadline, now) == 0 &&
+                       call->hedging_enabled) {
+                call->completed = true;
+                call->completed_fast.store(true, std::memory_order_release);
+                deadline_and_finish = true;
+                first_req_id = call->first_req_id;
+                resp_trace_id = attempt->ctrl->trace_id();
+                resp_headers = attempt->ctrl->response_headers();
+                losers = std::move(call->active_attempts);
+                call->active_attempts.clear();
+            } else if (call->pending_legs > 0) {
+                wait_for_other_legs = true;
+            } else {
+                call->last_endpoint = ep_id;
+                call->response_trace_id = attempt->ctrl->trace_id();
+                call->response_headers = attempt->ctrl->response_headers();
+            }
         }
     }
 
-    lb_->report_finish(ep_id, latency_us, ok);
+    if (won_call) {
+        if (attempt->is_hedge) {
+            hedged_requests_won_.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (auto& loser : losers) {
+            if (loser && loser->ctrl) {
+                loser->canceled_by_hedge.store(true, std::memory_order_release);
+                loser->ctrl->StartCancel();
+            }
+        }
+        complete_call_unlocked(call, ERR_OK, "", attempts_now, first_req_id,
+                               std::move(resp_trace_id), std::move(resp_headers));
+        return;
+    }
 
-    if (ok) {
-        attempt->ep->consecutive_failures.store(0, std::memory_order_relaxed);
-        finalize_call(call, ERR_OK, "");
+    if (cancel_and_finish) {
+        for (auto& loser : losers) {
+            if (loser && loser->ctrl) {
+                loser->canceled_by_hedge.store(true, std::memory_order_release);
+                loser->ctrl->StartCancel();
+            }
+        }
+        complete_call_unlocked(call, ERR_INTERNAL, "RPC canceled", attempts_now, first_req_id,
+                               std::move(resp_trace_id), std::move(resp_headers));
+        return;
+    }
+
+    if (deadline_and_finish) {
+        for (auto& loser : losers) {
+            if (loser && loser->ctrl) {
+                loser->canceled_by_hedge.store(true, std::memory_order_release);
+                loser->ctrl->StartCancel();
+            }
+        }
+        complete_call_unlocked(call, ERR_DEADLINE_EXCEEDED, text, attempts_now, first_req_id,
+                               std::move(resp_trace_id), std::move(resp_headers));
+        return;
+    }
+
+    if (wait_for_other_legs) {
         return;
     }
 
@@ -673,23 +1080,20 @@ void BalancedRpcChannel::on_attempt_done(const std::shared_ptr<BalancedCall>& ca
     }
 
     const bool transport_failure = (code == ERR_NETWORK || code == ERR_TIMEOUT);
-    if (transport_failure) {
-        record_failure(attempt->ep);
-    }
-
-    if (call->is_canceled()) {
-        finalize_call(call, ERR_INTERNAL, "RPC canceled");
-        return;
-    }
-
     bool retry = false;
+    bool canceled_now = false;
     bool deadline_hit = false;
     uint32_t delay_ms = 0;
     {
         std::lock_guard<std::mutex> lock(call->mtx);
-        if (!call->completed && transport_failure && call->idempotent &&
-            attempts_now <= call->max_retries &&
-            !stopped_.load(std::memory_order_acquire)) {
+        if (call->completed) {
+            return;
+        }
+        if (call->is_canceled_locked()) {
+            canceled_now = true;
+        } else if (transport_failure && call->idempotent &&
+                   attempts_now <= call->max_retries &&
+                   !stopped_.load(std::memory_order_acquire)) {
             const uint32_t shift = std::min<uint32_t>(attempts_now - 1, 5u);
             delay_ms = call->backoff_ms * (1u << shift);
             if (call->deadline.has_value() &&
@@ -702,6 +1106,11 @@ void BalancedRpcChannel::on_attempt_done(const std::shared_ptr<BalancedCall>& ca
         } else if (call->deadline.has_value() && remaining_ms_until(*call->deadline, now) == 0) {
             deadline_hit = true;
         }
+    }
+
+    if (canceled_now) {
+        finalize_call(call, ERR_INTERNAL, "RPC canceled");
+        return;
     }
 
     if (deadline_hit) {
@@ -727,7 +1136,7 @@ bool BalancedRpcChannel::schedule_retry(const std::shared_ptr<BalancedCall>& cal
 
     SchedulerState::Item item;
     item.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
-    item.fn = [this, call] { dispatch_attempt(call); };
+    item.fn = [this, call] { dispatch_attempt(call, /*is_hedge=*/false); };
     item.cancel = [call] {
         BalancedRpcChannel::finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
     };
@@ -744,25 +1153,43 @@ bool BalancedRpcChannel::schedule_retry(const std::shared_ptr<BalancedCall>& cal
     return true;
 }
 
-void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call,
-                                       ErrorCode code,
-                                       const std::string& text) {
-    uint32_t attempts = 0;
-    uint64_t first_req_id = 0;
-    std::string response_trace_id;
-    NanoRpcController::HeaderMap response_headers;
-    {
-        std::lock_guard<std::mutex> lock(call->mtx);
-        if (call->completed) {
-            return;
-        }
-        call->completed = true;
-        attempts = call->attempts;
-        first_req_id = call->first_req_id;
-        response_trace_id = std::move(call->response_trace_id);
-        response_headers = std::move(call->response_headers);
+bool BalancedRpcChannel::schedule_hedge(const std::shared_ptr<BalancedCall>& call,
+                                        uint32_t delay_ms,
+                                        uint32_t primary_gen) {
+    auto state = scheduler_;
+    if (!state) {
+        return false;
     }
 
+    SchedulerState::Item item;
+    item.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+    std::weak_ptr<BalancedCall> weak_call = call;
+    item.fn = [this, weak_call, primary_gen] {
+        if (auto live = weak_call.lock()) {
+            dispatch_attempt(live, /*is_hedge=*/true, primary_gen);
+        }
+    };
+    // Empty cancel hook: shutdown fails the primary leg via endpoint shutdown.
+
+    {
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (state->stopped) {
+            return false;
+        }
+        item.seq = ++state->next_seq;
+        state->queue.push(std::move(item));
+    }
+    state->cv.notify_all();
+    return true;
+}
+
+void BalancedRpcChannel::complete_call_unlocked(const std::shared_ptr<BalancedCall>& call,
+                                                ErrorCode code,
+                                                const std::string& text,
+                                                uint32_t attempts,
+                                                uint64_t first_req_id,
+                                                std::string response_trace_id,
+                                                NanoRpcController::HeaderMap response_headers) {
     const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - call->start_tp)
                                 .count();
@@ -794,6 +1221,29 @@ void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call
         }
         call->wait_cv.notify_all();
     }
+}
+
+void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call,
+                                       ErrorCode code,
+                                       const std::string& text) {
+    uint32_t attempts = 0;
+    uint64_t first_req_id = 0;
+    std::string response_trace_id;
+    NanoRpcController::HeaderMap response_headers;
+    {
+        std::lock_guard<std::mutex> lock(call->mtx);
+        if (call->completed) {
+            return;
+        }
+        call->completed = true;
+        call->completed_fast.store(true, std::memory_order_release);
+        attempts = call->attempts;
+        first_req_id = call->first_req_id;
+        response_trace_id = std::move(call->response_trace_id);
+        response_headers = std::move(call->response_headers);
+    }
+    complete_call_unlocked(call, code, text, attempts, first_req_id,
+                           std::move(response_trace_id), std::move(response_headers));
 }
 
 void BalancedRpcChannel::start_balanced_call(const google::protobuf::MethodDescriptor* method,
@@ -852,6 +1302,18 @@ void BalancedRpcChannel::start_balanced_call(const google::protobuf::MethodDescr
         call->max_retries = nano_ctrl->max_retries();
         call->backoff_ms = nano_ctrl->retry_backoff_ms();
         call->idempotent = nano_ctrl->idempotent();
+        call->backup_request_ms = nano_ctrl->backup_request_ms();
+        call->hedging_enabled =
+            (call->backup_request_ms > 0) && call->idempotent && (opts_.max_hedged_attempts > 0);
+        if (call->hedging_enabled) {
+            if (request) {
+                call->request_copy.reset(request->New());
+                call->request_copy->CopyFrom(*request);
+            }
+            if (response) {
+                call->response_prototype.reset(response->New());
+            }
+        }
         nano_ctrl->clear_response_headers();
         if (!nano_ctrl->trace_id().empty()) {
             call->trace_id = nano_ctrl->trace_id();
@@ -866,6 +1328,7 @@ void BalancedRpcChannel::start_balanced_call(const google::protobuf::MethodDescr
             call->request_headers = nano_ctrl->request_headers();
         }
         if (!nano_ctrl->bind_cancel_target(call)) {
+            call->canceled_flag.store(true, std::memory_order_release);
             finalize_call(call, ERR_INTERNAL, "RPC canceled");
             return;
         }
@@ -876,7 +1339,8 @@ void BalancedRpcChannel::start_balanced_call(const google::protobuf::MethodDescr
         }
     }
 
-    dispatch_attempt(call);
+    credit_hedge_budget();
+    dispatch_attempt(call, /*is_hedge=*/false);
 }
 
 void BalancedRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,

@@ -118,10 +118,10 @@ private:
     void on_inbound_frame(DecodedFrame&& frame);
     void handle_timeout(uint64_t req_id, uint32_t expected_attempt);
     void cancel_in_flight(uint64_t req_id);
-    void fail_call(const std::shared_ptr<CallContext>& ctx,
-                   ErrorCode code,
-                   const std::string& reason,
-                   GateGuard* active_guard = nullptr);
+    static void fail_call(const std::shared_ptr<CallContext>& ctx,
+                          ErrorCode code,
+                          const std::string& reason,
+                          GateGuard* active_guard = nullptr);
 
     const uint64_t client_id_;
     std::shared_ptr<ConnPool> pool_;

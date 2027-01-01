@@ -35,7 +35,7 @@ jobs:
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(nproc)"
 
-      - name: Run unit and integration tests (10/10)
+      - name: Run unit and integration tests (11/11)
         run: ctest --test-dir build --output-on-failure --timeout 120
 
       - name: Verify nanorpc core library excludes example KvService
@@ -195,7 +195,7 @@ jobs:
             ${{ matrix.flag }}
           cmake --build build -j"$(nproc)"
 
-      - name: Run tests (10/10)
+      - name: Run tests (11/11)
         env:
           ASAN_OPTIONS: halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -215,13 +215,13 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install protobuf
 
-      - name: Release build and tests (10/10)
+      - name: Release build and tests (11/11)
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(sysctl -n hw.ncpu)"
           ctest --test-dir build --output-on-failure --timeout 120
 
-      - name: ASan+UBSan build and tests (10/10)
+      - name: ASan+UBSan build and tests (11/11)
         env:
           ASAN_OPTIONS: halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
@@ -230,7 +230,7 @@ jobs:
           cmake --build build_asan -j"$(sysctl -n hw.ncpu)"
           ctest --test-dir build_asan --output-on-failure --timeout 120
 
-      - name: TSan build and tests (10/10)
+      - name: TSan build and tests (11/11)
         env:
           TSAN_OPTIONS: halt_on_error=1
         run: |
