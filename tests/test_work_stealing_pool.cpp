@@ -281,6 +281,50 @@ void test_batch_submission_and_bounded_backpressure() {
     std::cout << "[PASS] try_post_batch and max_queue_size bounded backpressure\n";
 }
 
+void test_small_batch_wakes_multiple_workers_and_exception_isolation() {
+    // Regression for PR #1: a 2-task batch submitted to an idle pool must wake
+    // enough workers so a peer can steal task 1 even while task 0 blocks.
+    {
+        WorkStealingPool pool(2, 16);
+        std::this_thread::sleep_for(20ms);  // Let workers park in cv_.wait.
+
+        std::promise<void> peer_ran;
+        auto peer_fut = peer_ran.get_future();
+        std::atomic<bool> task0_saw_peer{false};
+
+        std::vector<WorkStealingPool::Task> small_batch;
+        small_batch.emplace_back([&peer_fut, &task0_saw_peer] {
+            if (peer_fut.wait_for(2s) == std::future_status::ready) {
+                task0_saw_peer.store(true, std::memory_order_release);
+            }
+        });
+        small_batch.emplace_back([&peer_ran] { peer_ran.set_value(); });
+
+        assert(pool.try_post_batch(small_batch) == 2);
+        pool.shutdown();
+        assert(task0_saw_peer.load(std::memory_order_acquire));
+        assert(pool.completed_tasks() == 2);
+    }
+
+    // Bare post/try_post_batch exceptions must not terminate workers or drop sibling tasks.
+    {
+        WorkStealingPool pool(2, 16);
+        std::atomic<int> ok_count{0};
+        std::vector<WorkStealingPool::Task> batch;
+        batch.emplace_back([] { throw std::runtime_error("ws-boom-1"); });
+        batch.emplace_back([&ok_count] { ok_count.fetch_add(1, std::memory_order_relaxed); });
+        batch.emplace_back([] { throw 7; });
+        batch.emplace_back([&ok_count] { ok_count.fetch_add(1, std::memory_order_relaxed); });
+        assert(pool.try_post_batch(batch) == 4);
+        assert(pool.submit([] { return 99; }).get() == 99);
+        pool.shutdown();
+        assert(ok_count.load() == 2);
+        assert(pool.completed_tasks() == 5);
+    }
+
+    std::cout << "[PASS] small-batch multi-worker wakeup and exception isolation\n";
+}
+
 }  // namespace
 
 int main() {
@@ -289,6 +333,7 @@ int main() {
     test_move_only_and_exception_propagation();
     test_idempotent_graceful_shutdown_drains();
     test_batch_submission_and_bounded_backpressure();
+    test_small_batch_wakes_multiple_workers_and_exception_isolation();
     std::cout << "All work_stealing_pool tests passed.\n";
     return 0;
 }

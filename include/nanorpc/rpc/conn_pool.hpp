@@ -39,7 +39,10 @@ public:
     ConnPool(const ConnPool&) = delete;
     ConnPool& operator=(const ConnPool&) = delete;
 
-    void set_frame_callback(FrameCallback cb) { frame_cb_ = std::move(cb); }
+    void set_frame_callback(FrameCallback cb) {
+        std::lock_guard<std::mutex> lock(cb_mtx_);
+        frame_cb_ = std::move(cb);
+    }
 
     void start();
     void stop();
@@ -59,6 +62,10 @@ public:
     }
 
 private:
+    static constexpr uint64_t kAccessStopBit = uint64_t{1} << 63;
+
+    bool enter_access() const noexcept;
+    void exit_access() const noexcept;
     net::TcpConnectionPtr try_pick_healthy() noexcept;
     void on_connection(const net::TcpConnectionPtr& conn);
     void on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf);
@@ -67,10 +74,14 @@ private:
     const std::string server_ip_;
     const uint16_t server_port_;
     ConnPoolOptions opts_;
+
+    mutable std::mutex cb_mtx_;
     FrameCallback frame_cb_;
 
+    std::mutex lifecycle_mtx_;
     std::atomic<bool> started_{false};
     std::atomic<bool> stopped_{false};
+    mutable std::atomic<uint64_t> access_gate_{0};
 
     std::vector<net::EventLoop*> loops_;
     std::vector<std::thread> io_threads_;

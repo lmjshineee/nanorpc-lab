@@ -34,6 +34,9 @@ public:
     bool is_in_loop_thread() const noexcept {
         return thread_id_ == std::this_thread::get_id();
     }
+    bool is_looping() const noexcept {
+        return looping_.load(std::memory_order_acquire);
+    }
 
     void run_in_loop(Functor cb);
     void queue_in_loop(Functor cb);

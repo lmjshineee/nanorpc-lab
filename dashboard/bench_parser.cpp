@@ -44,8 +44,13 @@ bool starts_with(const std::string& s, const std::string& prefix) {
 }
 
 bool parse_u64(const std::string& token, std::uint64_t& out) {
-    if (token.empty() || token[0] == '-' || token[0] == '+') {
+    if (token.empty()) {
         return false;
+    }
+    for (unsigned char ch : token) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
     }
     errno = 0;
     char* end = nullptr;
@@ -61,10 +66,22 @@ bool parse_double(const std::string& token, double& out) {
     if (token.empty()) {
         return false;
     }
+    const unsigned char first = static_cast<unsigned char>(token[0]);
+    if (!(first >= '0' && first <= '9') && first != '.') {
+        return false;
+    }
+    if (token.size() >= 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X')) {
+        return false;
+    }
+    for (unsigned char ch : token) {
+        if (ch <= 0x20u || ch == 0x7fu) {
+            return false;
+        }
+    }
     errno = 0;
     char* end = nullptr;
     const double v = std::strtod(token.c_str(), &end);
-    if (errno == ERANGE || end != token.c_str() + token.size() || !std::isfinite(v)) {
+    if (errno == ERANGE || end != token.c_str() + token.size() || !std::isfinite(v) || v < 0.0) {
         return false;
     }
     out = v;
@@ -160,6 +177,15 @@ bool parse_latency_line(const std::string& rest, BenchResult& result, std::strin
     }
     if (seen_mask != 0xFF) {
         error = "Latency 行字段不完整";
+        return false;
+    }
+    if (!(result.latency_min_us <= result.latency_p50_us &&
+          result.latency_p50_us <= result.latency_p90_us &&
+          result.latency_p90_us <= result.latency_p95_us &&
+          result.latency_p95_us <= result.latency_p99_us &&
+          result.latency_p99_us <= result.latency_p999_us &&
+          result.latency_p999_us <= result.latency_max_us)) {
+        error = "Latency 行百分位不满足单调递增关系";
         return false;
     }
     return true;

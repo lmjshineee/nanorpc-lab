@@ -34,15 +34,24 @@ void Channel::handle_event_with_guard() {
         if (close_cb_) {
             close_cb_();
         }
+        if (is_none_event()) {
+            return;
+        }
     }
     if (revents_ & kErrorEvent) {
         if (error_cb_) {
             error_cb_();
         }
+        if (is_none_event()) {
+            return;
+        }
     }
     if (revents_ & kReadEvent) {
         if (read_cb_) {
             read_cb_();
+        }
+        if (is_none_event()) {
+            return;
         }
     }
     if (revents_ & kWriteEvent) {

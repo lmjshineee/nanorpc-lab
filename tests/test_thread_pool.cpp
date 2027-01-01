@@ -380,6 +380,27 @@ void test_batch_operations() {
     std::cout << "[PASS] BlockingQueue pop_batch and ThreadPool try_post_batch\n";
 }
 
+void test_bare_task_exception_isolation() {
+    ThreadPool pool(2, 32);
+    std::atomic<int> ok_count{0};
+
+    std::vector<ThreadPool::Task> batch;
+    batch.emplace_back([] { throw std::runtime_error("boom-0"); });
+    batch.emplace_back([&ok_count] { ok_count.fetch_add(1, std::memory_order_relaxed); });
+    batch.emplace_back([] { throw 42; });
+    batch.emplace_back([&ok_count] { ok_count.fetch_add(1, std::memory_order_relaxed); });
+    assert(pool.try_post_batch(batch) == 4);
+
+    assert(pool.post([] { throw std::runtime_error("boom-single"); }));
+    auto fut = pool.submit([] { return 123; });
+    assert(fut.get() == 123);
+
+    pool.shutdown();
+    assert(ok_count.load() == 2);
+    assert(pool.completed_tasks() == 6);
+    std::cout << "[PASS] ThreadPool isolates bare task exceptions without losing sibling tasks\n";
+}
+
 }  // namespace
 
 int main() {
@@ -387,6 +408,7 @@ int main() {
     test_blocking_queue();
     test_thread_pool();
     test_batch_operations();
+    test_bare_task_exception_isolation();
     std::cout << "All thread_pool tests passed.\n";
     return 0;
 }

@@ -439,14 +439,20 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
         return;
     }
 
+    bool gate_rejected = false;
     {
         std::lock_guard<std::mutex> lock(ep_state->gate_mtx);
         if (stopped_.load(std::memory_order_acquire) || ep_state->shutting_down ||
             !ep_state->channel) {
-            finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
-            return;
+            gate_rejected = true;
+        } else {
+            ++ep_state->active_dispatches;
         }
-        ++ep_state->active_dispatches;
+    }
+    if (gate_rejected) {
+        // Release ep_state->gate_mtx before running user completion callbacks to avoid self-deadlock.
+        finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
+        return;
     }
 
     auto attempt = std::make_shared<AttemptInfo>();
@@ -608,8 +614,8 @@ bool BalancedRpcChannel::schedule_retry(const std::shared_ptr<BalancedCall>& cal
     SchedulerState::Item item;
     item.due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
     item.fn = [this, call] { dispatch_attempt(call); };
-    item.cancel = [this, call] {
-        finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
+    item.cancel = [call] {
+        BalancedRpcChannel::finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
     };
 
     {

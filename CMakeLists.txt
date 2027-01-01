@@ -34,6 +34,7 @@ function(nanorpc_apply_sanitizers target scope)
     if(NANORPC_ENABLE_ASAN)
         target_compile_options(${target} ${scope}
             $<BUILD_INTERFACE:-fsanitize=address,undefined>
+            $<BUILD_INTERFACE:-fno-sanitize-recover=all>
             $<BUILD_INTERFACE:-fno-omit-frame-pointer>
             $<BUILD_INTERFACE:-g>)
         target_link_options(${target} ${scope}
@@ -67,13 +68,10 @@ if(NOT Protobuf_FOUND)
 endif()
 
 if(TARGET protobuf::protoc)
-    get_target_property(PROTOC_EXECUTABLE protobuf::protoc IMPORTED_LOCATION)
-    if(NOT PROTOC_EXECUTABLE)
-        get_target_property(PROTOC_EXECUTABLE protobuf::protoc IMPORTED_LOCATION_RELEASE)
-    endif()
-endif()
-if(NOT PROTOC_EXECUTABLE)
+    set(NANORPC_PROTOC_CMD $<TARGET_FILE:protobuf::protoc>)
+else()
     find_program(PROTOC_EXECUTABLE protoc REQUIRED)
+    set(NANORPC_PROTOC_CMD "${PROTOC_EXECUTABLE}")
 endif()
 
 # ============================================================================
@@ -151,7 +149,7 @@ file(MAKE_DIRECTORY "${NANORPC_META_GEN_DIR}")
 
 add_custom_command(
     OUTPUT "${NANORPC_META_SRC}" "${NANORPC_META_HDR}"
-    COMMAND "${PROTOC_EXECUTABLE}"
+    COMMAND ${NANORPC_PROTOC_CMD}
     ARGS --cpp_out=${NANORPC_META_GEN_DIR} -I ${CMAKE_CURRENT_SOURCE_DIR}/proto
          "${CMAKE_CURRENT_SOURCE_DIR}/proto/rpc_meta.proto"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/proto/rpc_meta.proto"
@@ -192,7 +190,7 @@ if(NANORPC_BUILD_EXAMPLES OR NANORPC_BUILD_BENCH OR NANORPC_BUILD_TESTS)
 
     add_custom_command(
         OUTPUT "${NANORPC_KV_SRC}" "${NANORPC_KV_HDR}"
-        COMMAND "${PROTOC_EXECUTABLE}"
+        COMMAND ${NANORPC_PROTOC_CMD}
         ARGS --cpp_out=${NANORPC_KV_GEN_DIR} -I ${CMAKE_CURRENT_SOURCE_DIR}/proto
              "${CMAKE_CURRENT_SOURCE_DIR}/proto/kv_service.proto"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/proto/kv_service.proto"
@@ -236,6 +234,18 @@ if(NANORPC_BUILD_TESTS)
     nanorpc_add_test(test_work_stealing_pool tests/test_work_stealing_pool.cpp)
     nanorpc_add_test(test_load_balancer tests/test_load_balancer.cpp)
     nanorpc_add_test(test_rpc_e2e_reliability tests/test_rpc_e2e_reliability.cpp nanorpc_kv_proto)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bench_parser.cpp" AND
+       EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/dashboard/bench_parser.cpp")
+        add_executable(test_bench_parser
+            tests/test_bench_parser.cpp
+            dashboard/bench_parser.cpp
+        )
+        nanorpc_configure_target(test_bench_parser PRIVATE PRIVATE)
+        target_include_directories(test_bench_parser PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/dashboard")
+        target_compile_options(test_bench_parser PRIVATE -UNDEBUG -fno-exceptions -fno-rtti)
+        add_test(NAME test_bench_parser COMMAND test_bench_parser)
+    endif()
 endif()
 
 # ============================================================================
@@ -284,6 +294,9 @@ endif()
 # Install & Package Config Export (find_package(nanorpc CONFIG REQUIRED))
 # ============================================================================
 if(NANORPC_ENABLE_INSTALL)
+    if(NANORPC_ENABLE_ASAN OR NANORPC_ENABLE_TSAN)
+        message(STATUS "Skipping nanorpc install/export targets for sanitizer-instrumented build")
+    else()
     include(CMakePackageConfigHelpers)
 
     install(TARGETS nanorpc
@@ -328,4 +341,5 @@ if(NANORPC_ENABLE_INSTALL)
         "${CMAKE_CURRENT_BINARY_DIR}/nanorpcConfigVersion.cmake"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/nanorpc"
     )
+    endif()
 endif()

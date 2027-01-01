@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <sys/types.h>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,7 @@ public:
 
 private:
     void handle_accept();
+    void teardown_in_base_loop();
     void remove_connection(const TcpConnectionPtr& conn);
     void remove_connection_in_loop(const TcpConnectionPtr& conn);
     EventLoop* get_next_loop();
@@ -51,11 +53,16 @@ private:
     EventLoop* base_loop_;
     const std::string name_;
     int listen_fd_{-1};
+    int idle_fd_{-1};
     int listen_family_{0};
     uint16_t bound_port_{0};
     std::string unix_path_;
+    dev_t unix_dev_{0};
+    ino_t unix_ino_{0};
+    bool has_unix_stat_{false};
     std::string listen_endpoint_;
     std::unique_ptr<Channel> accept_channel_;
+    std::shared_ptr<std::atomic<bool>> alive_{std::make_shared<std::atomic<bool>>(true)};
 
     std::size_t num_threads_{0};
     std::size_t next_loop_idx_{0};

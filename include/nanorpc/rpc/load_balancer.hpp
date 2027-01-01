@@ -130,11 +130,17 @@ public:
                               cur, cur - 1, std::memory_order_relaxed)) {
         }
 
-        constexpr double kAlpha = 0.2;
-        const double sample = std::max(0.0, latency_us);
-        double old = ep.ewma_latency_us.load(std::memory_order_relaxed);
-        const double next = (1.0 - kAlpha) * old + kAlpha * sample;
-        ep.ewma_latency_us.store(next, std::memory_order_relaxed);
+        if (std::isfinite(latency_us) && latency_us >= 0.0) {
+            constexpr double kAlpha = 0.2;
+            double old = ep.ewma_latency_us.load(std::memory_order_relaxed);
+            if (!std::isfinite(old) || old < 0.0) {
+                old = latency_us;
+            }
+            const double next = (1.0 - kAlpha) * old + kAlpha * latency_us;
+            if (std::isfinite(next)) {
+                ep.ewma_latency_us.store(next, std::memory_order_relaxed);
+            }
+        }
     }
 
 protected:

@@ -82,21 +82,79 @@ std::shared_ptr<SyncState> acquire_thread_local_sync_state() {
 
 }  // namespace
 
+struct NanoRpcChannel::CallbackGate {
+    static constexpr uint64_t kClosedBit = uint64_t{1} << 63;
+    std::atomic<uint64_t> state{0};
+
+    bool try_enter() noexcept {
+        uint64_t s = state.load(std::memory_order_acquire);
+        while ((s & kClosedBit) == 0) {
+            if (state.compare_exchange_weak(
+                    s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void exit() noexcept {
+        state.fetch_sub(1, std::memory_order_release);
+    }
+
+    void close_and_drain() noexcept {
+        state.fetch_or(kClosedBit, std::memory_order_acq_rel);
+        while ((state.load(std::memory_order_acquire) & ~kClosedBit) != 0) {
+            std::this_thread::yield();
+        }
+    }
+};
+
+struct NanoRpcChannel::GateGuard {
+    CallbackGate* gate{nullptr};
+    bool active{false};
+
+    explicit GateGuard(CallbackGate* g) noexcept : gate(g), active(g != nullptr) {}
+    GateGuard(const GateGuard&) = delete;
+    GateGuard& operator=(const GateGuard&) = delete;
+
+    void release() noexcept {
+        if (active) {
+            active = false;
+            gate->exit();
+        }
+    }
+    ~GateGuard() noexcept { release(); }
+};
+
 NanoRpcChannel::NanoRpcChannel(std::string server_ip,
                                uint16_t server_port,
                                ConnPoolOptions pool_opts)
     : client_id_(generate_client_id()),
       pool_(std::make_shared<ConnPool>(std::move(server_ip), server_port, pool_opts)),
-      owns_pool_(true) {
-    pool_->set_frame_callback([this](DecodedFrame&& frame) { on_inbound_frame(std::move(frame)); });
+      owns_pool_(true),
+      gate_(std::make_shared<CallbackGate>()) {
+    auto gate = gate_;
+    pool_->set_frame_callback([this, gate](DecodedFrame&& frame) {
+        if (!gate->try_enter()) {
+            return;
+        }
+        on_inbound_frame(std::move(frame));
+    });
     pool_->start();
 }
 
 NanoRpcChannel::NanoRpcChannel(std::shared_ptr<ConnPool> pool)
     : client_id_(generate_client_id()),
       pool_(std::move(pool)),
-      owns_pool_(false) {
-    pool_->set_frame_callback([this](DecodedFrame&& frame) { on_inbound_frame(std::move(frame)); });
+      owns_pool_(false),
+      gate_(std::make_shared<CallbackGate>()) {
+    auto gate = gate_;
+    pool_->set_frame_callback([this, gate](DecodedFrame&& frame) {
+        if (!gate->try_enter()) {
+            return;
+        }
+        on_inbound_frame(std::move(frame));
+    });
     pool_->start();
 }
 
@@ -105,11 +163,19 @@ NanoRpcChannel::~NanoRpcChannel() {
 }
 
 void NanoRpcChannel::shutdown() {
+    std::lock_guard<std::mutex> shutdown_lock(shutdown_mtx_);
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
-    // Fail any remaining in-flight calls cleanly so callers never hang
+    if (gate_) {
+        gate_->close_and_drain();
+    }
+    if (!owns_pool_ && pool_) {
+        pool_->set_frame_callback({});
+    }
+
+    // Fail any remaining in-flight calls cleanly so callers never hang.
     std::vector<std::shared_ptr<CallContext>> remaining;
     for (auto& shard : shards_) {
         std::lock_guard<std::mutex> lock(shard.mtx);
@@ -140,37 +206,55 @@ void NanoRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method
             nano_ctrl = &fallback_ctrl;
         }
         SyncLatchClosure latch(acquire_thread_local_sync_state());
-        start_async_call(method, nano_ctrl, request, response, &latch);
+        start_async_call(method, controller, nano_ctrl, request, response, &latch);
         latch.wait();
         if (controller && controller != nano_ctrl && nano_ctrl->Failed()) {
             controller->SetFailed(nano_ctrl->ErrorText());
         }
     } else {
-        start_async_call(method, nano_ctrl, request, response, done);
+        start_async_call(method, controller, nano_ctrl, request, response, done);
     }
 }
 
 void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* method,
+                                      google::protobuf::RpcController* raw_ctrl,
                                       NanoRpcController* ctrl,
                                       const google::protobuf::Message* request,
                                       google::protobuf::Message* response,
                                       google::protobuf::Closure* done) {
     total_calls_.fetch_add(1, std::memory_order_relaxed);
 
-    if (stopped_.load(std::memory_order_acquire)) {
+    auto fail_early = [&](ErrorCode code, const std::string& reason) {
         if (ctrl) {
-            ctrl->set_error(ERR_NETWORK, "Channel stopped");
+            ctrl->set_error(code, reason);
+        } else if (raw_ctrl) {
+            raw_ctrl->SetFailed(reason);
         }
         done->Run();
+    };
+
+    if (!gate_ || !gate_->try_enter()) {
+        fail_early(ERR_NETWORK, "Channel stopped");
+        return;
+    }
+
+    GateGuard gate_guard(gate_.get());
+
+    if (stopped_.load(std::memory_order_acquire)) {
+        gate_guard.release();
+        fail_early(ERR_NETWORK, "Channel stopped");
         return;
     }
 
     std::string serialized_req;
     if (!request->SerializeToString(&serialized_req)) {
-        if (ctrl) {
-            ctrl->set_error(ERR_BAD_REQUEST, "Failed to serialize Protobuf request");
-        }
-        done->Run();
+        gate_guard.release();
+        fail_early(ERR_BAD_REQUEST, "Failed to serialize Protobuf request");
+        return;
+    }
+    if (serialized_req.size() > FrameCodec::kMaxBodySize) {
+        gate_guard.release();
+        fail_early(ERR_BAD_REQUEST, "Serialized request exceeds maximum frame body size");
         return;
     }
 
@@ -186,6 +270,7 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
     ctx->method_name = std::string(method->name());
     ctx->req_body = std::move(serialized_req);
     ctx->response = response;
+    ctx->raw_ctrl = raw_ctrl;
     ctx->ctrl = ctrl;
     ctx->done = done;
 
@@ -216,10 +301,8 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
     ctx->timer_loop = pool_->timer_loop(req_id);
 
     if (!ctx->timer_loop) {
-        if (ctrl) {
-            ctrl->set_error(ERR_NETWORK, "ConnPool has no active I/O loop");
-        }
-        done->Run();
+        gate_guard.release();
+        fail_early(ERR_NETWORK, "ConnPool has no active I/O loop");
         return;
     }
 
@@ -229,11 +312,21 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
         shard.map[req_id] = ctx;
     }
 
-    dispatch_attempt(ctx);
+    dispatch_attempt(ctx, &gate_guard);
 }
 
-void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx) {
-    const uint32_t approx_attempt = ctx->attempt + 1;
+void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx,
+                                      GateGuard* active_guard) {
+    uint32_t prev_attempt = 0;
+    {
+        std::lock_guard<std::mutex> lock(ctx->mtx);
+        if (ctx->completed) {
+            return;
+        }
+        prev_attempt = ctx->attempt;
+    }
+
+    const uint32_t approx_attempt = prev_attempt + 1;
     const uint32_t wait_conn_ms = (approx_attempt == 1)
                                       ? std::min<uint32_t>(ctx->timeout_ms / 2, 200u)
                                       : 0u;
@@ -241,6 +334,8 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx) {
     const bool has_conn = (conn && conn->connected());
 
     std::string wire;
+    std::string encode_err;
+    bool canceled = false;
     uint32_t cur_attempt = 0;
     net::TimerId tid = 0;
     net::EventLoop* target_loop = nullptr;
@@ -251,8 +346,10 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx) {
         if (ctx->completed) {
             return;
         }
-        if (ctx->ctrl && ctx->ctrl->IsCanceled()) {
+        if ((ctx->ctrl && ctx->ctrl->IsCanceled()) ||
+            (ctx->raw_ctrl && ctx->raw_ctrl->IsCanceled())) {
             ctx->completed = true;
+            canceled = true;
             cur_attempt = ctx->attempt;
         } else {
             cur_attempt = ++ctx->attempt;
@@ -273,26 +370,41 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx) {
                 }
             }
 
-            wire = FrameCodec::encode(
-                ctx->req_id, meta, ctx->req_body, pool_->options().enable_crc);
+            try {
+                wire = FrameCodec::encode(
+                    ctx->req_id, meta, ctx->req_body, pool_->options().enable_crc);
+            } catch (const std::exception& e) {
+                ctx->completed = true;
+                encode_err = e.what();
+            }
 
-            target_loop = has_conn ? conn->get_loop() : pool_->timer_loop(ctx->req_id);
-            ctx->timer_loop = target_loop;
-            tid = net::TimerQueue::allocate_id();
-            ctx->timer_id = tid;
-            exp = std::chrono::steady_clock::now() + std::chrono::milliseconds(ctx->timeout_ms);
+            if (encode_err.empty()) {
+                target_loop = has_conn ? conn->get_loop() : pool_->timer_loop(ctx->req_id);
+                ctx->timer_loop = target_loop;
+                tid = net::TimerQueue::allocate_id();
+                ctx->timer_id = tid;
+                exp = net::TimerQueue::add_duration_clamped(
+                    std::chrono::steady_clock::now(), std::chrono::milliseconds(ctx->timeout_ms));
+            }
         }
     }
 
-    if (wire.empty()) {
+    if (canceled || !encode_err.empty()) {
         auto& shard = shard_for(ctx->req_id);
         {
             std::lock_guard<std::mutex> lock(shard.mtx);
             shard.map.erase(ctx->req_id);
         }
+        const ErrorCode code = canceled ? ERR_INTERNAL : ERR_BAD_REQUEST;
+        const std::string reason = canceled ? "RPC canceled" : encode_err;
         if (ctx->ctrl) {
             ctx->ctrl->set_attempts_used(cur_attempt);
-            ctx->ctrl->set_error(ERR_INTERNAL, "RPC canceled");
+            ctx->ctrl->set_error(code, reason);
+        } else if (ctx->raw_ctrl) {
+            ctx->raw_ctrl->SetFailed(reason);
+        }
+        if (active_guard) {
+            active_guard->release();
         }
         ctx->done->Run();
         return;
@@ -302,17 +414,28 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx) {
         total_retries_.fetch_add(1, std::memory_order_relaxed);
     }
 
+    auto gate = gate_;
     if (has_conn && target_loop) {
         // Fused timer arming + socket send on conn's own EventLoop:
         // Cuts cross-thread queue_in_loop calls in half and ensures response-side cancel_timer runs in-loop!
         const uint64_t req_id = ctx->req_id;
         target_loop->run_in_loop(
-            [this, conn, target_loop, tid, exp, req_id, cur_attempt, buf = std::move(wire)]() mutable {
+            [this, gate, conn, target_loop, tid, exp, req_id, cur_attempt,
+             buf = std::move(wire)]() mutable {
+                if (!gate->try_enter()) {
+                    return;
+                }
                 target_loop->add_timer_with_id_in_loop(
-                    tid, exp, [this, req_id, cur_attempt] { handle_timeout(req_id, cur_attempt); });
+                    tid, exp, [this, gate, req_id, cur_attempt] {
+                        if (!gate->try_enter()) {
+                            return;
+                        }
+                        handle_timeout(req_id, cur_attempt);
+                    });
                 conn->send(std::move(buf));
+                gate->exit();
             });
-    } else if (ctx->max_retries == 0 || !ctx->idempotent) {
+    } else if (ctx->max_retries == 0 || !ctx->idempotent || !target_loop) {
         auto& shard = shard_for(ctx->req_id);
         bool erased = false;
         {
@@ -320,18 +443,32 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx) {
             erased = (shard.map.erase(ctx->req_id) > 0);
         }
         if (erased) {
+            if (active_guard) {
+                active_guard->release();
+            }
             fail_call(ctx, ERR_NETWORK, "No healthy connection to RPC server");
         }
-    } else if (target_loop) {
+    } else {
         const uint64_t req_id = ctx->req_id;
-        target_loop->run_in_loop([this, target_loop, tid, exp, req_id, cur_attempt] {
+        target_loop->run_in_loop([this, gate, target_loop, tid, exp, req_id, cur_attempt] {
+            if (!gate->try_enter()) {
+                return;
+            }
             target_loop->add_timer_with_id_in_loop(
-                tid, exp, [this, req_id, cur_attempt] { handle_timeout(req_id, cur_attempt); });
+                tid, exp, [this, gate, req_id, cur_attempt] {
+                    if (!gate->try_enter()) {
+                        return;
+                    }
+                    handle_timeout(req_id, cur_attempt);
+                });
+            gate->exit();
         });
     }
 }
 
 void NanoRpcChannel::on_inbound_frame(DecodedFrame&& frame) {
+    GateGuard gate_guard(gate_.get());
+
     if (frame.meta.msg_type() != MSG_RESPONSE) {
         return;
     }
@@ -349,6 +486,7 @@ void NanoRpcChannel::on_inbound_frame(DecodedFrame&& frame) {
     }
 
     net::TimerId tid = 0;
+    net::EventLoop* timer_loop = nullptr;
     uint32_t attempts = 0;
     {
         std::lock_guard<std::mutex> lock(ctx->mtx);
@@ -358,11 +496,12 @@ void NanoRpcChannel::on_inbound_frame(DecodedFrame&& frame) {
         ctx->completed = true;
         tid = ctx->timer_id;
         ctx->timer_id = 0;
+        timer_loop = ctx->timer_loop;
         attempts = ctx->attempt;
     }
 
-    if (tid != 0 && ctx->timer_loop) {
-        ctx->timer_loop->cancel_timer(tid);
+    if (tid != 0 && timer_loop) {
+        timer_loop->cancel_timer(tid);
     }
 
     const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -385,19 +524,27 @@ void NanoRpcChannel::on_inbound_frame(DecodedFrame&& frame) {
     if (frame.meta.error_code() != ERR_OK) {
         if (ctx->ctrl) {
             ctx->ctrl->set_error(frame.meta.error_code(), frame.meta.error_text());
+        } else if (ctx->raw_ctrl) {
+            ctx->raw_ctrl->SetFailed(frame.meta.error_text());
         }
     } else if (!ctx->response->ParseFromString(frame.body)) {
         if (ctx->ctrl) {
             ctx->ctrl->set_error(ERR_BAD_REQUEST, "Failed to parse Protobuf response payload");
+        } else if (ctx->raw_ctrl) {
+            ctx->raw_ctrl->SetFailed("Failed to parse Protobuf response payload");
         }
     } else if (ctx->ctrl) {
         ctx->ctrl->set_error(ERR_OK, "");
     }
 
+    // Release gate before invoking user callback so callback may safely call shutdown().
+    gate_guard.release();
     ctx->done->Run();
 }
 
 void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) {
+    GateGuard gate_guard(gate_.get());
+
     std::shared_ptr<CallContext> ctx;
     {
         auto& shard = shard_for(req_id);
@@ -412,6 +559,7 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
     bool retry_immediately = false;
     bool terminal_timeout = false;
     uint32_t attempts = 0;
+    auto gate = gate_;
 
     {
         std::lock_guard<std::mutex> lock(ctx->mtx);
@@ -426,12 +574,18 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
         if (can_retry) {
             const uint32_t shift = std::min<uint32_t>(expected_attempt - 1, 5u);
             const uint32_t delay_ms = ctx->backoff_ms * (1u << shift);
-            if (delay_ms == 0) {
+            if (delay_ms == 0 || !ctx->timer_loop) {
                 retry_immediately = true;
             } else {
                 ctx->timer_id = ctx->timer_loop->run_after(
                     std::chrono::milliseconds(delay_ms),
-                    [this, ctx] { dispatch_attempt(ctx); });
+                    [this, gate, ctx] {
+                        if (!gate->try_enter()) {
+                            return;
+                        }
+                        GateGuard lg(gate.get());
+                        dispatch_attempt(ctx, &lg);
+                    });
             }
         } else {
             ctx->completed = true;
@@ -441,7 +595,7 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
     }
 
     if (retry_immediately) {
-        dispatch_attempt(ctx);
+        dispatch_attempt(ctx, &gate_guard);
         return;
     }
 
@@ -455,13 +609,16 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                     std::chrono::steady_clock::now() - ctx->start_tp)
                                     .count();
+        const std::string reason =
+            "RPC timeout after " + std::to_string(attempts) + " attempt(s)";
         if (ctx->ctrl) {
             ctx->ctrl->set_attempts_used(attempts);
             ctx->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
-            ctx->ctrl->set_error(
-                ERR_TIMEOUT,
-                "RPC timeout after " + std::to_string(attempts) + " attempt(s)");
+            ctx->ctrl->set_error(ERR_TIMEOUT, reason);
+        } else if (ctx->raw_ctrl) {
+            ctx->raw_ctrl->SetFailed(reason);
         }
+        gate_guard.release();
         ctx->done->Run();
     }
 }
@@ -470,6 +627,7 @@ void NanoRpcChannel::fail_call(const std::shared_ptr<CallContext>& ctx,
                                ErrorCode code,
                                const std::string& reason) {
     net::TimerId tid = 0;
+    net::EventLoop* timer_loop = nullptr;
     uint32_t attempts = 0;
     {
         std::lock_guard<std::mutex> lock(ctx->mtx);
@@ -479,10 +637,11 @@ void NanoRpcChannel::fail_call(const std::shared_ptr<CallContext>& ctx,
         ctx->completed = true;
         tid = ctx->timer_id;
         ctx->timer_id = 0;
+        timer_loop = ctx->timer_loop;
         attempts = ctx->attempt;
     }
-    if (tid != 0 && ctx->timer_loop) {
-        ctx->timer_loop->cancel_timer(tid);
+    if (tid != 0 && timer_loop) {
+        timer_loop->cancel_timer(tid);
     }
     const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - ctx->start_tp)
@@ -491,6 +650,8 @@ void NanoRpcChannel::fail_call(const std::shared_ptr<CallContext>& ctx,
         ctx->ctrl->set_attempts_used(attempts);
         ctx->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
         ctx->ctrl->set_error(code, reason);
+    } else if (ctx->raw_ctrl) {
+        ctx->raw_ctrl->SetFailed(reason);
     }
     ctx->done->Run();
 }

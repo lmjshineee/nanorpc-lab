@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <queue>
 #include <unordered_map>
@@ -29,6 +30,10 @@ public:
         static std::atomic<TimerId> next_id{1};
         return next_id.fetch_add(1, std::memory_order_relaxed);
     }
+
+    // Saturating steady_clock addition preventing signed duration overflow UB.
+    static Timestamp add_duration_clamped(Timestamp base,
+                                          std::chrono::milliseconds delta) noexcept;
 
     // Returns true if the newly inserted timer became the earliest expiration.
     bool add_timer_in_loop(TimerId id,
@@ -63,10 +68,14 @@ private:
     };
 
     void prune_stale_top();
+    void compact_heap_if_needed();
 
     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> heap_;
     std::unordered_map<TimerId, TimerState> active_;
     std::unordered_set<TimerId> pre_cancelled_;
+    std::deque<TimerId> pre_cancelled_order_;
+    bool dispatching_{false};
+    std::unordered_set<TimerId> dispatching_cancelled_;
 };
 
 }  // namespace nanorpc::net

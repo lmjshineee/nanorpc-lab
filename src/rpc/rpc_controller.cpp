@@ -53,7 +53,7 @@ std::string NanoRpcController::generate_trace_id() {
 
 void NanoRpcController::Reset() {
     failed_ = false;
-    canceled_ = false;
+    canceled_.store(false, std::memory_order_release);
     drop_response_for_test_ = false;
     error_code_ = ERR_OK;
     error_text_.clear();

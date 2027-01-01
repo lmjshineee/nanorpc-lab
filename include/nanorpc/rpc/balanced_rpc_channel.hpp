@@ -66,9 +66,9 @@ private:
     void dispatch_attempt(const std::shared_ptr<BalancedCall>& call);
     void on_attempt_done(const std::shared_ptr<BalancedCall>& call,
                          const std::shared_ptr<AttemptInfo>& attempt);
-    void finalize_call(const std::shared_ptr<BalancedCall>& call,
-                       ErrorCode code,
-                       const std::string& text);
+    static void finalize_call(const std::shared_ptr<BalancedCall>& call,
+                              ErrorCode code,
+                              const std::string& text);
     void record_failure(const std::shared_ptr<EndpointState>& ep);
     bool schedule_retry(const std::shared_ptr<BalancedCall>& call, uint32_t delay_ms);
     static void scheduler_loop(std::shared_ptr<SchedulerState> state);

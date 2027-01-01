@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <google/protobuf/service.h>
 #include <optional>
@@ -23,9 +24,9 @@ public:
     void Reset() override;
     bool Failed() const override { return failed_; }
     std::string ErrorText() const override { return error_text_; }
-    void StartCancel() override { canceled_ = true; }
+    void StartCancel() override { canceled_.store(true, std::memory_order_release); }
     void SetFailed(const std::string& reason) override;
-    bool IsCanceled() const override { return canceled_; }
+    bool IsCanceled() const override { return canceled_.load(std::memory_order_acquire); }
     void NotifyOnCancel(google::protobuf::Closure* callback) override { (void)callback; }
 
     // Policy configuration
@@ -80,7 +81,7 @@ public:
 
 private:
     bool failed_{false};
-    bool canceled_{false};
+    std::atomic<bool> canceled_{false};
     bool drop_response_for_test_{false};
     ErrorCode error_code_{ERR_OK};
     std::string error_text_;

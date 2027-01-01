@@ -83,7 +83,6 @@ EventLoop::~EventLoop() {
 
 void EventLoop::loop() {
     looping_.store(true, std::memory_order_release);
-    quit_.store(false, std::memory_order_release);
 
     while (!quit_.load(std::memory_order_acquire)) {
         active_channels_.clear();
@@ -114,7 +113,10 @@ void EventLoop::quit() {
     quit_.store(true, std::memory_order_release);
     if (!is_in_loop_thread() && wakeup_write_fd_ >= 0) {
         uint64_t one = 1;
-        const ssize_t n = ::write(wakeup_write_fd_, &one, sizeof(one));
+        ssize_t n = 0;
+        do {
+            n = ::write(wakeup_write_fd_, &one, sizeof(one));
+        } while (n < 0 && errno == EINTR);
         (void)n;
     }
 }
@@ -153,7 +155,10 @@ void EventLoop::wakeup() {
     std::lock_guard<std::mutex> lock(wakeup_mtx_);
     if (wakeup_write_fd_ >= 0) {
         uint64_t one = 1;
-        const ssize_t n = ::write(wakeup_write_fd_, &one, sizeof(one));
+        ssize_t n = 0;
+        do {
+            n = ::write(wakeup_write_fd_, &one, sizeof(one));
+        } while (n < 0 && errno == EINTR);
         (void)n;
     }
 }
@@ -218,7 +223,7 @@ bool EventLoop::has_channel(Channel* channel) const {
 
 TimerId EventLoop::run_after(std::chrono::milliseconds delay, TimerCallback cb) {
     const TimerId id = TimerQueue::allocate_id();
-    const Timestamp exp = std::chrono::steady_clock::now() + delay;
+    const Timestamp exp = TimerQueue::add_duration_clamped(std::chrono::steady_clock::now(), delay);
     if (is_in_loop_thread()) {
         timer_queue_.add_timer_in_loop(id, exp, std::chrono::milliseconds(0), std::move(cb));
     } else {
@@ -231,7 +236,8 @@ TimerId EventLoop::run_after(std::chrono::milliseconds delay, TimerCallback cb) 
 
 TimerId EventLoop::run_every(std::chrono::milliseconds interval, TimerCallback cb) {
     const TimerId id = TimerQueue::allocate_id();
-    const Timestamp exp = std::chrono::steady_clock::now() + interval;
+    const Timestamp exp =
+        TimerQueue::add_duration_clamped(std::chrono::steady_clock::now(), interval);
     if (is_in_loop_thread()) {
         timer_queue_.add_timer_in_loop(id, exp, interval, std::move(cb));
     } else {

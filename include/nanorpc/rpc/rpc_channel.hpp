@@ -45,6 +45,9 @@ public:
     uint64_t total_timeouts() const noexcept { return total_timeouts_.load(std::memory_order_relaxed); }
 
 private:
+    struct CallbackGate;
+    struct GateGuard;
+
     struct CallContext {
         uint64_t req_id{0};
         std::chrono::steady_clock::time_point start_tp;
@@ -55,6 +58,7 @@ private:
         NanoRpcController::HeaderMap request_headers;
 
         google::protobuf::Message* response{nullptr};
+        google::protobuf::RpcController* raw_ctrl{nullptr};
         NanoRpcController* ctrl{nullptr};
         google::protobuf::Closure* done{nullptr};
 
@@ -82,12 +86,14 @@ private:
     }
 
     void start_async_call(const google::protobuf::MethodDescriptor* method,
+                          google::protobuf::RpcController* raw_ctrl,
                           NanoRpcController* ctrl,
                           const google::protobuf::Message* request,
                           google::protobuf::Message* response,
                           google::protobuf::Closure* done);
 
-    void dispatch_attempt(const std::shared_ptr<CallContext>& ctx);
+    void dispatch_attempt(const std::shared_ptr<CallContext>& ctx,
+                          GateGuard* active_guard = nullptr);
     void on_inbound_frame(DecodedFrame&& frame);
     void handle_timeout(uint64_t req_id, uint32_t expected_attempt);
     void fail_call(const std::shared_ptr<CallContext>& ctx,
@@ -97,7 +103,9 @@ private:
     const uint64_t client_id_;
     std::shared_ptr<ConnPool> pool_;
     bool owns_pool_{false};
+    std::mutex shutdown_mtx_;
     std::atomic<bool> stopped_{false};
+    std::shared_ptr<CallbackGate> gate_;
 
     std::array<Shard, kNumShards> shards_;
     std::atomic<uint64_t> next_req_id_{1};

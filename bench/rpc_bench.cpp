@@ -3,21 +3,34 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <fcntl.h>
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <spawn.h>
+#include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
+extern char** environ;
+
 #include "kv_service.pb.h"
 #include "nanorpc/log/async_logger.hpp"
 #include "nanorpc/net/event_loop.hpp"
+#include "nanorpc/net/socket_address.hpp"
 #include "nanorpc/rpc/conn_pool.hpp"
 #include "nanorpc/rpc/frame_codec.hpp"
 #include "nanorpc/rpc/rpc_channel.hpp"
@@ -27,9 +40,79 @@
 
 namespace {
 
-constexpr const char* kAsyncLogPath = "/tmp/nanorpc_bench_async.log";
-constexpr const char* kSyncLogPath = "/tmp/nanorpc_bench_sync.log";
 constexpr uint32_t kBenchTimeoutMs = 5000;
+
+std::string create_private_temp_dir() {
+    char tmpl[] = "/tmp/nanorpc_bench_XXXXXX";
+    char* dir = ::mkdtemp(tmpl);
+    if (!dir) {
+        throw std::runtime_error(std::string("mkdtemp failed: ") + std::strerror(errno));
+    }
+    return std::string(dir);
+}
+
+std::FILE* open_private_log_file(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        throw std::runtime_error("Failed to create private log file '" + path + "': " +
+                                 std::strerror(errno));
+    }
+    std::FILE* fp = ::fdopen(fd, "wb");
+    if (!fp) {
+        const int err = errno;
+        ::close(fd);
+        throw std::runtime_error("fdopen failed for '" + path + "': " + std::strerror(err));
+    }
+    return fp;
+}
+
+bool is_valid_profile_path(const std::string& path) {
+    if (path.empty() || path[0] == '-') {
+        return false;
+    }
+    for (unsigned char ch : path) {
+        if (ch < 0x20u || ch == 0x7fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#if defined(__APPLE__)
+int run_macos_sample_profiler(pid_t target_pid, const std::string& out_file) {
+    std::string bin = "/usr/bin/sample";
+    std::string pid_arg = std::to_string(target_pid);
+    std::string dur_arg = "1";
+    std::string flag_arg = "-file";
+    std::string file_arg = out_file;
+    char* argv[] = {bin.data(), pid_arg.data(), dur_arg.data(), flag_arg.data(), file_arg.data(),
+                    nullptr};
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return -1;
+    }
+    const bool actions_ok =
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0;
+    pid_t child = -1;
+    int spawn_rc = actions_ok
+                       ? ::posix_spawn(&child, bin.c_str(), &actions, nullptr, argv, environ)
+                       : EINVAL;
+    posix_spawn_file_actions_destroy(&actions);
+    if (spawn_rc != 0) {
+        return spawn_rc;
+    }
+
+    int status = 0;
+    while (::waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return errno;
+        }
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
+}
+#endif
 
 enum class BenchMode {
     kInproc,
@@ -90,17 +173,23 @@ void print_usage(const char* prog) {
         << "  --skew-pct=0                    (0..100, % of requests with CPU work)\n"
         << "  --skew-iters=0                  (hash iterations for skewed requests)\n"
         << "  --crc=1|0\n"
-        << "  --log=off|sync_sim|async\n";
+        << "  --log=off|sync_sim|async\n"
+        << "  --profile-out=/path/to/out.txt  (macOS only: capture /usr/bin/sample)\n";
 }
 
 bool parse_size(const std::string& text, std::size_t& out) {
     if (text.empty()) {
         return false;
     }
+    for (unsigned char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
     try {
         std::size_t pos = 0;
         const unsigned long long v = std::stoull(text, &pos, 10);
-        if (pos != text.size()) {
+        if (pos != text.size() || v > std::numeric_limits<std::size_t>::max()) {
             return false;
         }
         out = static_cast<std::size_t>(v);
@@ -247,13 +336,27 @@ ParseResult parse_config(int argc, char** argv, BenchConfig& cfg) {
                 return ParseResult::kError;
             }
         } else if (key == "profile-out") {
+#if !defined(__APPLE__)
+            std::cerr << "--profile-out is only supported on macOS\n";
+            return ParseResult::kError;
+#else
+            if (!is_valid_profile_path(val)) {
+                std::cerr << "Invalid --profile-out path: " << val << "\n";
+                return ParseResult::kError;
+            }
             cfg.profile_out = val;
+#endif
         } else {
             std::cerr << "Unknown option: --" << key << "\n";
             return ParseResult::kError;
         }
     }
 
+    if (cfg.mode == BenchMode::kRemote &&
+        !nanorpc::net::SocketAddress::is_unix_endpoint(cfg.host) && cfg.port == 0) {
+        std::cerr << "--port must be > 0 for TCP remote mode\n";
+        return ParseResult::kError;
+    }
     if (cfg.client_threads == 0 || cfg.conns == 0 || cfg.client_io == 0 ||
         cfg.pipeline == 0 || cfg.requests == 0) {
         std::cerr << "client-threads, conns, client-io, pipeline and requests must be > 0\n";
@@ -298,11 +401,12 @@ const char* pool_type_name(nanorpc::rpc::WorkerPoolType type) {
 class BenchServiceImpl final : public nanorpc::example::KvService {
 public:
     explicit BenchServiceImpl(BenchLogMode mode,
+                              std::string sync_log_path = "",
                               std::size_t skew_pct = 0,
                               std::size_t skew_iters = 0)
         : mode_(mode), skew_pct_(skew_pct), skew_iters_(skew_iters) {
         if (mode_ == BenchLogMode::kSyncSim) {
-            fp_ = std::fopen(kSyncLogPath, "wb");
+            fp_ = open_private_log_file(sync_log_path);
         }
     }
 
@@ -551,98 +655,30 @@ int main(int argc, char** argv) {
     }
 
     auto& logger = nanorpc::log::AsyncLogger::instance();
-    if (cfg.log == BenchLogMode::kAsync) {
-        logger.set_level(nanorpc::log::LogLevel::kInfo);
-        logger.set_console_echo(false);
-        std::remove(kAsyncLogPath);
-        logger.start(kAsyncLogPath);
-    } else {
-        logger.set_level(nanorpc::log::LogLevel::kOff);
-        if (cfg.log == BenchLogMode::kSyncSim) {
-            std::remove(kSyncLogPath);
-        }
-    }
+    std::string temp_dir;
+    std::string async_log_path;
+    std::string sync_log_path;
+    std::string auto_unix_path;
 
-    std::promise<nanorpc::net::EventLoop*> loop_ready;
     std::thread base_thread;
     nanorpc::net::EventLoop* base_loop = nullptr;
     std::unique_ptr<nanorpc::rpc::RpcServer> server;
     std::unique_ptr<BenchServiceImpl> service;
-
-    uint16_t port = cfg.port;
-    std::string connect_host = cfg.host;
-
-    if (cfg.mode == BenchMode::kInproc) {
-        if (cfg.transport == BenchTransport::kUnix) {
-            const std::string path =
-                cfg.unix_path.empty()
-                    ? ("/tmp/nanorpc_bench_" + std::to_string(::getpid()) + ".sock")
-                    : cfg.unix_path;
-            connect_host = "unix://" + path;
-        } else if (cfg.transport == BenchTransport::kIpv6) {
-            connect_host = "::1";
-        } else {
-            connect_host = "127.0.0.1";
-        }
-
-        auto loop_fut = loop_ready.get_future();
-        base_thread = std::thread([&loop_ready] {
-            nanorpc::net::EventLoop loop;
-            loop_ready.set_value(&loop);
-            loop.loop();
-        });
-        base_loop = loop_fut.get();
-
-        service = std::make_unique<BenchServiceImpl>(cfg.log, cfg.skew_pct, cfg.skew_iters);
-
-        nanorpc::rpc::RpcServerOptions server_opts;
-        server_opts.listen_ip = connect_host;
-        server_opts.listen_port = 0;
-        server_opts.io_threads = cfg.io_threads;
-        server_opts.worker_threads = cfg.worker_threads;
-        server_opts.worker_pool_type = cfg.pool_type;
-        server_opts.enable_crc = cfg.crc;
-
-        server = std::make_unique<nanorpc::rpc::RpcServer>(base_loop, server_opts);
-        server->register_service(service.get());
-        server->start();
-        port = server->port();
-    } else if (cfg.log != BenchLogMode::kOff) {
-        std::cerr << "[warn] --log applies to the embedded inproc server; ignored in remote mode\n";
-    }
-
-    std::cout << "Config: mode=" << mode_name(cfg.mode)
-              << " transport=" << transport_name(cfg.transport)
-              << " host=" << connect_host
-              << " port=" << port
-              << " io_threads=" << cfg.io_threads
-              << " worker_threads=" << cfg.worker_threads
-              << " pool=" << pool_type_name(cfg.pool_type)
-              << " client_threads=" << cfg.client_threads
-              << " conns=" << cfg.conns
-              << " client_io=" << cfg.client_io
-              << " pipeline=" << cfg.pipeline
-              << " requests=" << cfg.requests
-              << " payload=" << cfg.payload
-              << " skew_pct=" << cfg.skew_pct
-              << " skew_iters=" << cfg.skew_iters
-              << " crc=" << (cfg.crc ? 1 : 0)
-              << " log=" << log_mode_name(cfg.log) << "\n";
-
-    nanorpc::rpc::ConnPoolOptions pool_opts;
-    pool_opts.pool_size = cfg.conns;
-    pool_opts.io_threads = cfg.client_io;
-    pool_opts.connect_timeout_ms = 2000;
-    pool_opts.heartbeat_interval_ms = 5000;
-    pool_opts.enable_crc = cfg.crc;
-
-    nanorpc::rpc::NanoRpcChannel channel(connect_host, port, pool_opts);
-    nanorpc::example::KvService_Stub stub(&channel);
+    std::unique_ptr<nanorpc::rpc::NanoRpcChannel> channel;
+    std::thread profiler_thread;
+    bool async_logger_started = false;
 
     auto cleanup = [&] {
-        channel.shutdown();
+        if (profiler_thread.joinable()) {
+            profiler_thread.join();
+        }
+        if (channel) {
+            channel->shutdown();
+            channel.reset();
+        }
         if (server) {
             server->stop();
+            server.reset();
         }
         if (base_loop) {
             base_loop->quit();
@@ -650,141 +686,281 @@ int main(int argc, char** argv) {
         if (base_thread.joinable()) {
             base_thread.join();
         }
+        base_loop = nullptr;
         service.reset();
-        if (cfg.log == BenchLogMode::kAsync) {
+        if (async_logger_started) {
             logger.flush_sync();
             logger.stop();
+            async_logger_started = false;
+        }
+        if (!async_log_path.empty()) {
+            std::remove(async_log_path.c_str());
+            async_log_path.clear();
+        }
+        if (!sync_log_path.empty()) {
+            std::remove(sync_log_path.c_str());
+            sync_log_path.clear();
+        }
+        if (!auto_unix_path.empty()) {
+            std::remove(auto_unix_path.c_str());
+            auto_unix_path.clear();
+        }
+        if (!temp_dir.empty()) {
+            ::rmdir(temp_dir.c_str());
+            temp_dir.clear();
         }
     };
 
-    const auto connect_deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (channel.pool()->active_connections() < cfg.conns &&
-           std::chrono::steady_clock::now() < connect_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
-    if (channel.pool()->active_connections() == 0) {
-        std::cerr << "Failed to connect to RPC server at " << connect_host << ":" << port
-                  << "\n";
-        cleanup();
-        return 1;
-    }
+    struct CleanupGuard {
+        decltype(cleanup)& fn;
+        ~CleanupGuard() { fn(); }
+    } cleanup_guard{cleanup};
 
-    const std::string payload(cfg.payload, 'x');
-    const std::size_t wire_bytes_per_call = compute_wire_bytes_per_echo(cfg.payload, cfg.crc);
+    try {
+        const bool need_temp_dir =
+            (cfg.mode == BenchMode::kInproc &&
+             (cfg.log == BenchLogMode::kAsync || cfg.log == BenchLogMode::kSyncSim ||
+              (cfg.transport == BenchTransport::kUnix && cfg.unix_path.empty())));
+        if (need_temp_dir) {
+            temp_dir = create_private_temp_dir();
+        }
 
-    std::vector<std::unique_ptr<ThreadContext>> contexts;
-    contexts.reserve(cfg.client_threads);
-    for (std::size_t i = 0; i < cfg.client_threads; ++i) {
-        contexts.push_back(std::make_unique<ThreadContext>());
-    }
-
-    const std::size_t base_count = cfg.requests / cfg.client_threads;
-    const std::size_t remainder = cfg.requests % cfg.client_threads;
-
-    std::vector<std::thread> clients;
-    clients.reserve(cfg.client_threads);
-
-    std::thread profiler_thread;
-    if (!cfg.profile_out.empty()) {
-        const pid_t self_pid = ::getpid();
-        const std::string out_file = cfg.profile_out;
-        profiler_thread = std::thread([self_pid, out_file] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
-            std::string cmd = "/usr/bin/sample " + std::to_string(self_pid) +
-                              " 1 -file " + out_file + " >/dev/null 2>&1";
-            const int rc = std::system(cmd.c_str());
-            (void)rc;
-        });
-    }
-
-    const auto bench_start = std::chrono::steady_clock::now();
-    for (std::size_t i = 0; i < cfg.client_threads; ++i) {
-        const std::size_t count = base_count + (i < remainder ? 1 : 0);
-        ThreadContext* ctx = contexts[i].get();
-        clients.emplace_back([&stub, &cfg, &payload, ctx, count] {
-            run_client_thread(&stub, cfg, payload, ctx, count);
-        });
-    }
-    for (auto& thread : clients) {
-        thread.join();
-    }
-    const auto bench_end = std::chrono::steady_clock::now();
-    if (profiler_thread.joinable()) {
-        profiler_thread.join();
-    }
-
-    const uint64_t retries = channel.total_retries();
-    const uint64_t worker_steals = server ? server->worker_steal_count() : 0;
-
-    std::vector<uint64_t> latencies;
-    latencies.reserve(cfg.requests);
-    std::size_t successes = 0;
-    std::size_t failures = 0;
-    for (const auto& ctx : contexts) {
-        for (std::size_t i = 0; i < ctx->latency_us.size(); ++i) {
-            latencies.push_back(ctx->latency_us[i]);
-            if (ctx->ok[i] != 0) {
-                ++successes;
-            } else {
-                ++failures;
+        if (cfg.mode == BenchMode::kInproc && cfg.log == BenchLogMode::kAsync) {
+            async_log_path = temp_dir + "/bench_async.log";
+            std::FILE* probe = open_private_log_file(async_log_path);
+            std::fclose(probe);
+            logger.set_level(nanorpc::log::LogLevel::kInfo);
+            logger.set_console_echo(false);
+            logger.start(async_log_path);
+            async_logger_started = true;
+        } else {
+            logger.set_level(nanorpc::log::LogLevel::kOff);
+            if (cfg.mode == BenchMode::kInproc && cfg.log == BenchLogMode::kSyncSim) {
+                sync_log_path = temp_dir + "/bench_sync.log";
             }
         }
-    }
 
-    cleanup();
+        uint16_t port = cfg.port;
+        std::string connect_host = cfg.host;
 
-    std::sort(latencies.begin(), latencies.end());
+        if (cfg.mode == BenchMode::kInproc) {
+            if (cfg.transport == BenchTransport::kUnix) {
+                if (cfg.unix_path.empty()) {
+                    auto_unix_path = temp_dir + "/bench.sock";
+                    connect_host = "unix://" + auto_unix_path;
+                } else {
+                    connect_host = "unix://" + cfg.unix_path;
+                }
+            } else if (cfg.transport == BenchTransport::kIpv6) {
+                connect_host = "::1";
+            } else {
+                connect_host = "127.0.0.1";
+            }
 
-    const double wall_ms =
-        std::chrono::duration<double, std::milli>(bench_end - bench_start).count();
-    const double wall_sec = wall_ms / 1000.0;
-    const double qps = wall_sec > 0.0
-                           ? static_cast<double>(latencies.size()) / wall_sec
-                           : 0.0;
-    const double throughput_mb_s =
-        wall_sec > 0.0
-            ? (static_cast<double>(successes) * static_cast<double>(wire_bytes_per_call)) /
-                  (1024.0 * 1024.0) / wall_sec
-            : 0.0;
+            std::promise<nanorpc::net::EventLoop*> loop_ready;
+            auto loop_fut = loop_ready.get_future();
+            base_thread = std::thread([p = std::move(loop_ready)]() mutable {
+                try {
+                    nanorpc::net::EventLoop loop;
+                    p.set_value(&loop);
+                    loop.loop();
+                } catch (...) {
+                    try {
+                        p.set_exception(std::current_exception());
+                    } catch (...) {
+                    }
+                }
+            });
+            base_loop = loop_fut.get();
 
-    double avg_us = 0.0;
-    if (!latencies.empty()) {
-        double sum_us = 0.0;
-        for (uint64_t v : latencies) {
-            sum_us += static_cast<double>(v);
+            service = std::make_unique<BenchServiceImpl>(
+                cfg.log, sync_log_path, cfg.skew_pct, cfg.skew_iters);
+
+            nanorpc::rpc::RpcServerOptions server_opts;
+            server_opts.listen_ip = connect_host;
+            server_opts.listen_port = 0;
+            server_opts.io_threads = cfg.io_threads;
+            server_opts.worker_threads = cfg.worker_threads;
+            server_opts.worker_pool_type = cfg.pool_type;
+            server_opts.enable_crc = cfg.crc;
+
+            server = std::make_unique<nanorpc::rpc::RpcServer>(base_loop, server_opts);
+            server->register_service(service.get());
+            server->start();
+            port = server->port();
+        } else if (cfg.log != BenchLogMode::kOff) {
+            std::cerr << "[warn] --log applies to the embedded inproc server; ignored in remote mode\n";
         }
-        avg_us = sum_us / static_cast<double>(latencies.size());
+
+        std::cout << "Config: mode=" << mode_name(cfg.mode)
+                  << " transport=" << transport_name(cfg.transport)
+                  << " host=" << connect_host
+                  << " port=" << port
+                  << " io_threads=" << cfg.io_threads
+                  << " worker_threads=" << cfg.worker_threads
+                  << " pool=" << pool_type_name(cfg.pool_type)
+                  << " client_threads=" << cfg.client_threads
+                  << " conns=" << cfg.conns
+                  << " client_io=" << cfg.client_io
+                  << " pipeline=" << cfg.pipeline
+                  << " requests=" << cfg.requests
+                  << " payload=" << cfg.payload
+                  << " skew_pct=" << cfg.skew_pct
+                  << " skew_iters=" << cfg.skew_iters
+                  << " crc=" << (cfg.crc ? 1 : 0)
+                  << " log=" << log_mode_name(cfg.log) << "\n";
+
+        nanorpc::rpc::ConnPoolOptions pool_opts;
+        pool_opts.pool_size = cfg.conns;
+        pool_opts.io_threads = cfg.client_io;
+        pool_opts.connect_timeout_ms = 2000;
+        pool_opts.heartbeat_interval_ms = 5000;
+        pool_opts.enable_crc = cfg.crc;
+
+        channel = std::make_unique<nanorpc::rpc::NanoRpcChannel>(connect_host, port, pool_opts);
+        nanorpc::example::KvService_Stub stub(channel.get());
+
+        const auto connect_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (channel->pool()->active_connections() < cfg.conns &&
+               std::chrono::steady_clock::now() < connect_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (channel->pool()->active_connections() == 0) {
+            std::cerr << "Failed to connect to RPC server at " << connect_host << ":" << port
+                      << "\n";
+            return 1;
+        }
+
+        const std::string payload(cfg.payload, 'x');
+        const std::size_t wire_bytes_per_call = compute_wire_bytes_per_echo(cfg.payload, cfg.crc);
+
+        std::vector<std::unique_ptr<ThreadContext>> contexts;
+        contexts.reserve(cfg.client_threads);
+        for (std::size_t i = 0; i < cfg.client_threads; ++i) {
+            contexts.push_back(std::make_unique<ThreadContext>());
+        }
+
+        const std::size_t base_count = cfg.requests / cfg.client_threads;
+        const std::size_t remainder = cfg.requests % cfg.client_threads;
+
+        std::vector<std::thread> clients;
+        clients.reserve(cfg.client_threads);
+
+#if defined(__APPLE__)
+        if (!cfg.profile_out.empty()) {
+            const pid_t self_pid = ::getpid();
+            const std::string out_file = cfg.profile_out;
+            profiler_thread = std::thread([self_pid, out_file] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                const int rc = run_macos_sample_profiler(self_pid, out_file);
+                if (rc != 0) {
+                    std::cerr << "[warn] /usr/bin/sample exited with status " << rc << "\n";
+                }
+            });
+        }
+#endif
+
+        const auto bench_start = std::chrono::steady_clock::now();
+        try {
+            for (std::size_t i = 0; i < cfg.client_threads; ++i) {
+                const std::size_t count = base_count + (i < remainder ? 1 : 0);
+                ThreadContext* ctx = contexts[i].get();
+                clients.emplace_back([&stub, &cfg, &payload, ctx, count] {
+                    run_client_thread(&stub, cfg, payload, ctx, count);
+                });
+            }
+        } catch (...) {
+            for (auto& thread : clients) {
+                if (thread.joinable()) {
+                    thread.join();
+                }
+            }
+            throw;
+        }
+        for (auto& thread : clients) {
+            thread.join();
+        }
+        const auto bench_end = std::chrono::steady_clock::now();
+        if (profiler_thread.joinable()) {
+            profiler_thread.join();
+        }
+
+        const uint64_t retries = channel->total_retries();
+        const uint64_t worker_steals = server ? server->worker_steal_count() : 0;
+
+        std::vector<uint64_t> latencies;
+        latencies.reserve(cfg.requests);
+        std::size_t successes = 0;
+        std::size_t failures = 0;
+        for (const auto& ctx : contexts) {
+            for (std::size_t i = 0; i < ctx->latency_us.size(); ++i) {
+                latencies.push_back(ctx->latency_us[i]);
+                if (ctx->ok[i] != 0) {
+                    ++successes;
+                } else {
+                    ++failures;
+                }
+            }
+        }
+
+        cleanup();
+
+        std::sort(latencies.begin(), latencies.end());
+
+        const double wall_ms =
+            std::chrono::duration<double, std::milli>(bench_end - bench_start).count();
+        const double wall_sec = wall_ms / 1000.0;
+        const double qps = wall_sec > 0.0
+                               ? static_cast<double>(latencies.size()) / wall_sec
+                               : 0.0;
+        const double throughput_mb_s =
+            wall_sec > 0.0
+                ? (static_cast<double>(successes) * static_cast<double>(wire_bytes_per_call)) /
+                      (1024.0 * 1024.0) / wall_sec
+                : 0.0;
+
+        double avg_us = 0.0;
+        if (!latencies.empty()) {
+            double sum_us = 0.0;
+            for (uint64_t v : latencies) {
+                sum_us += static_cast<double>(v);
+            }
+            avg_us = sum_us / static_cast<double>(latencies.size());
+        }
+
+        const uint64_t min_us = latencies.empty() ? 0 : latencies.front();
+        const uint64_t max_us = latencies.empty() ? 0 : latencies.back();
+        const uint64_t p50 = percentile(latencies, 0.50);
+        const uint64_t p90 = percentile(latencies, 0.90);
+        const uint64_t p95 = percentile(latencies, 0.95);
+        const uint64_t p99 = percentile(latencies, 0.99);
+        const uint64_t p999 = percentile(latencies, 0.999);
+
+        std::cout << std::fixed << std::setprecision(2);
+        std::cout << "Total Requests: " << cfg.requests << "\n";
+        if (cfg.mode == BenchMode::kInproc &&
+            cfg.pool_type == nanorpc::rpc::WorkerPoolType::kWorkStealingPool &&
+            cfg.worker_threads > 0) {
+            std::cout << "Worker Steals: " << worker_steals << "\n";
+        }
+        std::cout << "Successes: " << successes << " Failures: " << failures
+                  << " Retries: " << retries << "\n";
+        std::cout << "Wall Time (ms): " << wall_ms << "\n";
+        std::cout << "QPS (req/s): " << qps << "\n";
+        std::cout << "Wire Throughput (MB/s): " << throughput_mb_s << "\n";
+        std::cout << "Latency (us): avg=" << avg_us
+                  << " min=" << min_us
+                  << " p50=" << p50
+                  << " p90=" << p90
+                  << " p95=" << p95
+                  << " p99=" << p99
+                  << " p99.9=" << p999
+                  << " max=" << max_us << "\n";
+
+        return failures == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+        std::cerr << "rpc_bench fatal error: " << e.what() << "\n";
+        return 1;
     }
-
-    const uint64_t min_us = latencies.empty() ? 0 : latencies.front();
-    const uint64_t max_us = latencies.empty() ? 0 : latencies.back();
-    const uint64_t p50 = percentile(latencies, 0.50);
-    const uint64_t p90 = percentile(latencies, 0.90);
-    const uint64_t p95 = percentile(latencies, 0.95);
-    const uint64_t p99 = percentile(latencies, 0.99);
-    const uint64_t p999 = percentile(latencies, 0.999);
-
-    std::cout << std::fixed << std::setprecision(2);
-    std::cout << "Total Requests: " << cfg.requests << "\n";
-    if (cfg.mode == BenchMode::kInproc &&
-        cfg.pool_type == nanorpc::rpc::WorkerPoolType::kWorkStealingPool &&
-        cfg.worker_threads > 0) {
-        std::cout << "Worker Steals: " << worker_steals << "\n";
-    }
-    std::cout << "Successes: " << successes << " Failures: " << failures
-              << " Retries: " << retries << "\n";
-    std::cout << "Wall Time (ms): " << wall_ms << "\n";
-    std::cout << "QPS (req/s): " << qps << "\n";
-    std::cout << "Wire Throughput (MB/s): " << throughput_mb_s << "\n";
-    std::cout << "Latency (us): avg=" << avg_us
-              << " min=" << min_us
-              << " p50=" << p50
-              << " p90=" << p90
-              << " p95=" << p95
-              << " p99=" << p99
-              << " p99.9=" << p999
-              << " max=" << max_us << "\n";
-
-    return failures == 0 ? 0 : 1;
 }

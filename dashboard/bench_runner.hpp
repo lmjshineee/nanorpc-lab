@@ -35,6 +35,7 @@ struct BenchRunOutcome {
     int exit_code{0};      // exited_normally == true 时有效
     int term_signal{0};    // exited_normally == false 时有效（被信号杀死）
     bool cancelled{false}; // 由 cancel()/shutdown() 触发的中止
+    bool timed_out{false}; // 超过最大运行时间被强制终止
     std::string stdout_text;
     std::string stderr_text;
 };
@@ -76,7 +77,7 @@ private:
     std::thread m_worker;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_cancel_requested{false};
-    std::atomic<pid_t> m_child_pid{0};
+    std::atomic<bool> m_shutting_down{false};
 };
 
 }  // namespace dashboard

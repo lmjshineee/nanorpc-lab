@@ -3,6 +3,8 @@
 #include "nanorpc/rpc/rpc_controller.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <exception>
 #include <utility>
 
 #include <google/protobuf/arena.h>
@@ -41,10 +43,11 @@ RpcServer::RpcServer(net::EventLoop* base_loop, RpcServerOptions opts)
     tcp_server_.set_message_callback(
         [this](const net::TcpConnectionPtr& conn, net::Buffer* buf) { on_message(conn, buf); });
 
-    if (opts_.rate_limit_qps > 0.0) {
-        const double burst = opts_.rate_limit_burst > 0.0
-                                 ? opts_.rate_limit_burst
-                                 : std::max(1.0, opts_.rate_limit_qps);
+    if (std::isfinite(opts_.rate_limit_qps) && opts_.rate_limit_qps > 0.0) {
+        const double burst =
+            (std::isfinite(opts_.rate_limit_burst) && opts_.rate_limit_burst > 0.0)
+                ? opts_.rate_limit_burst
+                : std::max(1.0, opts_.rate_limit_qps);
         rate_limiter_ = std::make_unique<TokenBucketLimiter>(opts_.rate_limit_qps, burst);
     }
     if (opts_.enable_idempotency_cache) {
@@ -97,8 +100,12 @@ void RpcServer::stop() {
 
 void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) {
     const bool use_workers = (worker_pool_ != nullptr) || (work_stealing_pool_ != nullptr);
+    struct QueuedRequestMeta {
+        uint64_t req_id;
+        std::string trace_id;
+    };
     std::vector<concurrent::ThreadPool::Task> batch_tasks;
-    std::vector<uint64_t> batch_req_ids;
+    std::vector<QueuedRequestMeta> batch_req_meta;
 
     while (true) {
         DecodedFrame frame;
@@ -136,8 +143,9 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
 
         if (use_workers) {
             const uint64_t rid = frame.request_id;
+            std::string tid = frame.meta.trace_id();
             auto shared_frame = std::make_shared<DecodedFrame>(std::move(frame));
-            batch_req_ids.push_back(rid);
+            batch_req_meta.push_back(QueuedRequestMeta{rid, std::move(tid)});
             batch_tasks.emplace_back([this, conn, shared_frame] {
                 execute_rpc_request(conn, std::move(*shared_frame));
             });
@@ -150,8 +158,9 @@ void RpcServer::on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf) 
         const std::size_t accepted = work_stealing_pool_
                                          ? work_stealing_pool_->try_post_batch(batch_tasks)
                                          : worker_pool_->try_post_batch(batch_tasks);
-        for (std::size_t i = accepted; i < batch_req_ids.size(); ++i) {
-            send_error_response(conn, batch_req_ids[i], ERR_INTERNAL, "Server overloaded");
+        for (std::size_t i = accepted; i < batch_req_meta.size(); ++i) {
+            send_error_response(conn, batch_req_meta[i].req_id, ERR_INTERNAL, "Server overloaded",
+                                batch_req_meta[i].trace_id);
         }
     }
 }
@@ -241,11 +250,23 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     }
 
     NoopClosure done;
-    svc_entry.service->CallMethod(method, &ctrl, req_msg, resp_msg, &done);
+    try {
+        svc_entry.service->CallMethod(method, &ctrl, req_msg, resp_msg, &done);
+    } catch (const std::exception& e) {
+        if (!ctrl.Failed()) {
+            ctrl.set_error(ERR_INTERNAL, std::string("Unhandled service exception: ") + e.what());
+        }
+    } catch (...) {
+        if (!ctrl.Failed()) {
+            ctrl.set_error(ERR_INTERNAL, "Unhandled non-standard service exception");
+        }
+    }
 
     const std::string& resp_trace_id =
         ctrl.trace_id().empty() ? inbound_trace_id : ctrl.trace_id();
     const NanoRpcController::HeaderMap& resp_headers = ctrl.response_headers();
+    const NanoRpcController::HeaderMap* resp_headers_ptr =
+        resp_headers.empty() ? nullptr : &resp_headers;
 
     const bool handler_failed = ctrl.Failed();
     ErrorCode result_code = ERR_OK;
@@ -258,7 +279,13 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
     std::string resp_body;
     if (!handler_failed && !resp_msg->SerializeToString(&resp_body)) {
         send_error_response(conn, frame.request_id, ERR_INTERNAL, "Failed to serialize response",
-                            resp_trace_id);
+                            resp_trace_id, resp_headers_ptr);
+        return;
+    }
+    if (!handler_failed && resp_body.size() > FrameCodec::kMaxBodySize) {
+        send_error_response(conn, frame.request_id, ERR_INTERNAL,
+                            "Serialized response exceeds maximum frame body size",
+                            resp_trace_id, resp_headers_ptr);
         return;
     }
 
@@ -302,7 +329,11 @@ void RpcServer::execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFr
         }
     }
 
-    conn->send(FrameCodec::encode(frame.request_id, resp_meta, resp_body, opts_.enable_crc));
+    try {
+        conn->send(FrameCodec::encode(frame.request_id, resp_meta, resp_body, opts_.enable_crc));
+    } catch (const std::exception& e) {
+        send_error_response(conn, frame.request_id, ERR_INTERNAL, e.what(), resp_trace_id);
+    }
 }
 
 void RpcServer::send_error_response(const net::TcpConnectionPtr& conn,
@@ -324,7 +355,16 @@ void RpcServer::send_error_response(const net::TcpConnectionPtr& conn,
             (*hdrs)[kv.first] = kv.second;
         }
     }
-    conn->send(FrameCodec::encode(req_id, resp_meta, "", opts_.enable_crc));
+    try {
+        conn->send(FrameCodec::encode(req_id, resp_meta, "", opts_.enable_crc));
+    } catch (const std::exception&) {
+        // Fallback without oversized headers/trace so client always receives an error frame.
+        RpcMeta minimal;
+        minimal.set_msg_type(MSG_RESPONSE);
+        minimal.set_error_code(code);
+        minimal.set_error_text("Response metadata exceeded frame limit");
+        conn->send(FrameCodec::encode(req_id, minimal, "", opts_.enable_crc));
+    }
 }
 
 void RpcServer::send_cached_response(const net::TcpConnectionPtr& conn,

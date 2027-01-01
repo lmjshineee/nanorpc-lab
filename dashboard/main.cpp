@@ -3,8 +3,13 @@
 #include "bench_parser.hpp"
 #include "bench_runner.hpp"
 
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -63,16 +68,22 @@ std::string tail_lines(const std::string& text, std::size_t max_lines) {
     return text.substr(pos, end - pos);
 }
 
-// 文本输入 -> 整数，带范围检查；成功返回空串
+// 文本输入 -> 非负整数，带范围检查；成功返回空串
 std::string parse_int_field(const char* name, const std::string& text, long long lo, long long hi,
                             long long& out) {
     if (text.empty()) {
         return std::string(name) + " 不能为空";
     }
+    for (unsigned char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return std::string(name) + " 不是非负整数: '" + text + "'";
+        }
+    }
+    errno = 0;
     char* end = nullptr;
     const long long v = std::strtoll(text.c_str(), &end, 10);
-    if (end != text.c_str() + text.size()) {
-        return std::string(name) + " 不是整数: '" + text + "'";
+    if (errno == ERANGE || end != text.c_str() + text.size()) {
+        return std::string(name) + " 数值溢出或非法: '" + text + "'";
     }
     if (v < lo || v > hi) {
         return std::string(name) + " 超出范围 [" + std::to_string(lo) + ", " + std::to_string(hi) +
@@ -80,6 +91,14 @@ std::string parse_int_field(const char* name, const std::string& text, long long
     }
     out = v;
     return std::string();
+}
+
+float clamp_to_chart_float(double v) {
+    if (!std::isfinite(v) || v < 0.0) {
+        return 0.0f;
+    }
+    constexpr double kMaxFloat = static_cast<double>(std::numeric_limits<float>::max());
+    return static_cast<float>(std::min(v, kMaxFloat));
 }
 
 struct HistoryEntry {
@@ -188,8 +207,8 @@ int main() {
         std::vector<std::string> labels;
         for (const HistoryEntry& e : history) {
             if (!e.has_result || !e.succeeded) continue;
-            qps_series[0].values().push_back(static_cast<float>(e.result.qps));
-            p99.values().push_back(static_cast<float>(e.result.latency_p99_us));
+            qps_series[0].values().push_back(clamp_to_chart_float(e.result.qps));
+            p99.values().push_back(clamp_to_chart_float(static_cast<double>(e.result.latency_p99_us)));
             labels.push_back("#" + std::to_string(e.index));
         }
         std::vector<ktui::ChartSeries> series;
@@ -254,11 +273,17 @@ int main() {
                 }
 
                 if (!outcome.run_error.empty()) {
-                    status = "运行错误";
+                    status = outcome.timed_out ? "已超时" : "运行错误";
                     errors.push_back(outcome.run_error);
                 } else if (outcome.cancelled) {
                     status = "已取消";
-                    errors.push_back("运行被 SIGTERM 终止");
+                    if (outcome.term_signal == SIGKILL) {
+                        errors.push_back("运行已取消（超时升级 SIGKILL 终止）");
+                    } else if (outcome.term_signal != 0) {
+                        errors.push_back("运行已取消（信号 " + std::to_string(outcome.term_signal) + "）");
+                    } else {
+                        errors.push_back("运行已取消");
+                    }
                 } else if (!outcome.exited_normally) {
                     status = "信号 " + std::to_string(outcome.term_signal);
                     errors.push_back("子进程被信号杀死: " + std::to_string(outcome.term_signal));
@@ -306,6 +331,15 @@ int main() {
         if (!started) {
             ui.running.set(false);
             ui.error_text.set("已有任务在运行");
+        }
+    };
+
+    auto not_running =
+        ktui::computed([running = ui.running]() { return !running.get(); }, ui.running);
+
+    auto on_cancel = [&]() {
+        if (ui.running.get()) {
+            runner.cancel();
         }
     };
 
@@ -357,7 +391,12 @@ int main() {
                     .variant(ktui::ButtonVariant::Accent)
                     .bind(&ktui::RenderButton::set_disabled, ui.running)
                     .on_click(on_run),
-                ktui::Button("清空历史").on_click(on_clear),
+                ktui::Button("取消")
+                    .bind(&ktui::RenderButton::set_disabled, not_running)
+                    .on_click(on_cancel),
+                ktui::Button("清空历史")
+                    .bind(&ktui::RenderButton::set_disabled, ui.running)
+                    .on_click(on_clear),
             }.spacing(8.0f)
         }.spacing(10.0f);
 

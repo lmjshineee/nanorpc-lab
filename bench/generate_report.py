@@ -2,17 +2,51 @@
 """Generate Markdown benchmark reports from run_bench_matrix.sh output."""
 
 import argparse
+import math
 import re
 import sys
 from typing import Dict, List, Optional
 
 
+MAX_INPUT_BYTES = 16 * 1024 * 1024  # 16 MiB cap on report input
+
 SCENARIO_RE = re.compile(r"^\s*==\s*(.+?)\s*$")
-QPS_RE = re.compile(r"^\s*QPS\s*\(req/s\):\s*([+-]?[\d.]+)")
-THROUGHPUT_RE = re.compile(r"^\s*Wire Throughput\s*\(MB/s\):\s*([+-]?[\d.]+)")
-REQUESTS_RE = re.compile(r"^\s*Total Requests:\s*([\d,]+)")
-LATENCY_RE = re.compile(r"^\s*Latency\s*\(us\):\s*(.*)$")
-LATENCY_PAIR_RE = re.compile(r"(avg|min|p50|p90|p95|p99|p99\.9|max)=([+-]?[\d.]+)")
+NONNEG_FLOAT_PATTERN = r"\d+(?:\.\d+)?"
+NONNEG_INT_PATTERN = r"\d+(?:,\d{3})*|\d+"
+
+REQUESTS_RE = re.compile(rf"^\s*Total Requests:\s*({NONNEG_INT_PATTERN})\s*$")
+SUCCESSES_RE = re.compile(
+    rf"^\s*Successes:\s*({NONNEG_INT_PATTERN})\s+Failures:\s*({NONNEG_INT_PATTERN})"
+    rf"\s+Retries:\s*({NONNEG_INT_PATTERN})\s*$"
+)
+QPS_RE = re.compile(rf"^\s*QPS\s*\(req/s\):\s*({NONNEG_FLOAT_PATTERN})\s*$")
+THROUGHPUT_RE = re.compile(rf"^\s*Wire Throughput\s*\(MB/s\):\s*({NONNEG_FLOAT_PATTERN})\s*$")
+LATENCY_RE = re.compile(r"^\s*Latency\s*\(us\):\s*(.+?)\s*$")
+LATENCY_TOKEN_RE = re.compile(
+    rf"^(avg|min|p50|p90|p95|p99|p99\.9|max)=({NONNEG_FLOAT_PATTERN})$"
+)
+
+
+def parse_nonneg_float(raw: str) -> Optional[float]:
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0.0:
+        return None
+    return value
+
+
+def parse_nonneg_int(raw: str) -> Optional[int]:
+    try:
+        value = int(raw.replace(",", ""))
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def escape_md_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
 def parse_text(text: str) -> List[Dict[str, object]]:
@@ -34,36 +68,90 @@ def parse_text(text: str) -> List[Dict[str, object]]:
 
         m = REQUESTS_RE.match(line)
         if m:
-            current["requests"] = int(m.group(1).replace(",", ""))
+            val = parse_nonneg_int(m.group(1))
+            if val is not None:
+                current["requests"] = val
+            continue
+
+        m = SUCCESSES_RE.match(line)
+        if m:
+            succ = parse_nonneg_int(m.group(1))
+            fail = parse_nonneg_int(m.group(2))
+            ret = parse_nonneg_int(m.group(3))
+            if succ is not None and fail is not None and ret is not None:
+                current["successes"] = succ
+                current["failures"] = fail
+                current["retries"] = ret
             continue
 
         m = QPS_RE.match(line)
         if m:
-            current["qps"] = float(m.group(1))
+            val = parse_nonneg_float(m.group(1))
+            if val is not None:
+                current["qps"] = val
             continue
 
         m = THROUGHPUT_RE.match(line)
         if m:
-            current["throughput"] = float(m.group(1))
+            val = parse_nonneg_float(m.group(1))
+            if val is not None:
+                current["throughput"] = val
             continue
 
         m = LATENCY_RE.match(line)
         if m:
-            for key, value in LATENCY_PAIR_RE.findall(m.group(1)):
-                current[key] = float(value)
+            parsed_pairs: Dict[str, float] = {}
+            valid_line = True
+            for token in m.group(1).split():
+                tm = LATENCY_TOKEN_RE.match(token)
+                if not tm:
+                    valid_line = False
+                    break
+                fval = parse_nonneg_float(tm.group(2))
+                if fval is None or tm.group(1) in parsed_pairs:
+                    valid_line = False
+                    break
+                parsed_pairs[tm.group(1)] = fval
+            if valid_line:
+                current.update(parsed_pairs)
             continue
 
-    # Only keep scenarios that carry benchmark metrics.
-    return [s for s in scenarios if "qps" in s and "p50" in s and "p99" in s]
+    # Only keep scenarios carrying complete, finite core metrics.
+    result: List[Dict[str, object]] = []
+    for s in scenarios:
+        if "qps" in s and "p50" in s and "p99" in s:
+            result.append(s)
+    return result
+
+
+def validate_scenarios(scenarios: List[Dict[str, object]], label: str) -> List[str]:
+    errors: List[str] = []
+    if not scenarios:
+        errors.append(f"{label}: no valid benchmark scenarios parsed")
+        return errors
+
+    seen = set()
+    for s in scenarios:
+        name = str(s["scenario"])
+        if name in seen:
+            errors.append(f"{label}: duplicate scenario name: {name}")
+        seen.add(name)
+        failures = s.get("failures")
+        if isinstance(failures, int) and failures > 0:
+            errors.append(f"{label}: scenario '{name}' reported Failures={failures}")
+    return errors
 
 
 def fmt_float(value: object, decimals: int = 2) -> str:
     if value is None:
         return "-"
     try:
-        return f"{float(value):,.{decimals}f}"
+        f = float(value)
     except (TypeError, ValueError):
-        return str(value)
+        return "-"
+    if not math.isfinite(f):
+        return "-"
+    return f"{f:,.{decimals}f}"
 
 
 def fmt_latency(value: object) -> str:
@@ -72,7 +160,9 @@ def fmt_latency(value: object) -> str:
     try:
         f = float(value)
     except (TypeError, ValueError):
-        return str(value)
+        return "-"
+    if not math.isfinite(f):
+        return "-"
     if abs(f - round(f)) < 1e-9:
         return f"{int(round(f)):,}"
     return f"{f:,.2f}"
@@ -84,7 +174,9 @@ def fmt_signed(value: object, decimals: int = 0) -> str:
     try:
         f = float(value)
     except (TypeError, ValueError):
-        return str(value)
+        return "-"
+    if not math.isfinite(f):
+        return "-"
     if decimals == 0:
         return f"{int(round(f)):+,}"
     return f"{f:+,.{decimals}f}"
@@ -110,9 +202,9 @@ def render_table(scenarios: List[Dict[str, object]]) -> str:
     ]
     for s in scenarios:
         requests = s.get("requests")
-        requests_str = f"{int(requests):,}" if requests is not None else "-"
+        requests_str = f"{int(requests):,}" if isinstance(requests, int) else "-"
         row = [
-            str(s["scenario"]),
+            escape_md_cell(str(s["scenario"])),
             requests_str,
             fmt_float(s.get("qps"), 2),
             fmt_float(s.get("throughput"), 2),
@@ -165,12 +257,16 @@ def render_compare(base: List[Dict[str, object]],
     for name, b, c in matched:
         b_qps = float(b["qps"])
         c_qps = float(c["qps"])
-        qps_pct = ((c_qps - b_qps) / b_qps * 100.0) if b_qps else None
-        qps_delta = f"{qps_pct:+.1f}%" if qps_pct is not None else "n/a"
+        qps_pct = (
+            ((c_qps - b_qps) / b_qps * 100.0)
+            if (math.isfinite(b_qps) and math.isfinite(c_qps) and b_qps > 0.0)
+            else None
+        )
+        qps_delta = f"{qps_pct:+.1f}%" if (qps_pct is not None and math.isfinite(qps_pct)) else "n/a"
         p50_diff = float(c["p50"]) - float(b["p50"])
         p99_diff = float(c["p99"]) - float(b["p99"])
         row = [
-            name,
+            escape_md_cell(name),
             fmt_float(b_qps, 2),
             fmt_float(c_qps, 2),
             qps_delta,
@@ -187,9 +283,13 @@ def render_compare(base: List[Dict[str, object]],
 
 def read_text(path: Optional[str]) -> str:
     if path is None or path == "-":
-        return sys.stdin.read()
-    with open(path, "r", encoding="utf-8") as fh:
-        return fh.read()
+        data = sys.stdin.read(MAX_INPUT_BYTES + 1)
+    else:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = fh.read(MAX_INPUT_BYTES + 1)
+    if len(data) > MAX_INPUT_BYTES:
+        raise ValueError(f"input exceeds maximum size ({MAX_INPUT_BYTES} bytes)")
+    return data
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -200,19 +300,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Compare two benchmark output files")
     args = parser.parse_args(argv)
 
-    if args.compare:
-        base = parse_text(read_text(args.compare[0]))
-        curr = parse_text(read_text(args.compare[1]))
-        if not base or not curr:
-            print("warning: no benchmark scenarios parsed", file=sys.stderr)
-        print(render_compare(base, curr))
-        return 0
+    if args.compare and args.path is not None:
+        parser.error("cannot specify both positional path and --compare")
 
-    scenarios = parse_text(read_text(args.path))
-    if not scenarios:
-        print("warning: no benchmark scenarios parsed", file=sys.stderr)
-    print(render_table(scenarios))
-    return 0
+    try:
+        if args.compare:
+            base = parse_text(read_text(args.compare[0]))
+            curr = parse_text(read_text(args.compare[1]))
+            errors = validate_scenarios(base, "base") + validate_scenarios(curr, "curr")
+            if errors:
+                for err in errors:
+                    print(f"error: {err}", file=sys.stderr)
+                return 1
+            print(render_compare(base, curr))
+            return 0
+
+        scenarios = parse_text(read_text(args.path))
+        errors = validate_scenarios(scenarios, "input")
+        if errors:
+            for err in errors:
+                print(f"error: {err}", file=sys.stderr)
+            return 1
+        print(render_table(scenarios))
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -55,6 +55,17 @@ public:
     template <typename InputIt>
     std::size_t try_push_batch(InputIt first, InputIt last) {
         std::size_t pushed = 0;
+        struct NotifyGuard {
+            std::condition_variable& cv;
+            std::size_t& count;
+            ~NotifyGuard() {
+                if (count == 1) {
+                    cv.notify_one();
+                } else if (count > 1) {
+                    cv.notify_all();
+                }
+            }
+        } notify{not_empty_, pushed};
         {
             std::lock_guard<std::mutex> lock(mtx_);
             if (closed_) {
@@ -67,11 +78,6 @@ public:
                 queue_.push_back(std::move(*first));
                 ++pushed;
             }
-        }
-        if (pushed == 1) {
-            not_empty_.notify_one();
-        } else if (pushed > 1) {
-            not_empty_.notify_all();
         }
         return pushed;
     }
@@ -107,7 +113,21 @@ public:
         if (max_batch == 0) {
             return 0;
         }
-        std::size_t take = 0;
+        std::size_t popped = 0;
+        struct NotifyGuard {
+            std::condition_variable& cv;
+            std::size_t capacity;
+            std::size_t& count;
+            ~NotifyGuard() {
+                if (capacity > 0) {
+                    if (count == 1) {
+                        cv.notify_one();
+                    } else if (count > 1) {
+                        cv.notify_all();
+                    }
+                }
+            }
+        } notify{not_full_, capacity_, popped};
         {
             std::unique_lock<std::mutex> lock(mtx_);
             not_empty_.wait(lock, [this] { return closed_ || !queue_.empty(); });
@@ -115,20 +135,16 @@ public:
                 return 0;
             }
             const std::size_t avail = queue_.size();
-            take = (avail <= 1) ? 1 : std::min<std::size_t>(max_batch, std::max<std::size_t>(1, avail / 2));
+            const std::size_t take =
+                (avail <= 1) ? 1 : std::min<std::size_t>(max_batch, std::max<std::size_t>(1, avail / 2));
+            out.reserve(take);
             for (std::size_t i = 0; i < take; ++i) {
                 out.push_back(std::move(queue_.front()));
                 queue_.pop_front();
+                ++popped;
             }
         }
-        if (capacity_ > 0) {
-            if (take == 1) {
-                not_full_.notify_one();
-            } else {
-                not_full_.notify_all();
-            }
-        }
-        return take;
+        return popped;
     }
 
     // Timed pop: returns false on timeout or when closed and drained.
