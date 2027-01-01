@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "nanorpc/rpc/conn_pool.hpp"
+#include "nanorpc/rpc/interceptor.hpp"
 #include "nanorpc/rpc/load_balancer.hpp"
+#include "nanorpc/rpc/rpc_context.hpp"
 #include "nanorpc/rpc/rpc_controller.hpp"
 
 namespace nanorpc::rpc {
@@ -47,6 +49,9 @@ public:
                     google::protobuf::Message* response,
                     google::protobuf::Closure* done) override;
 
+    // Appends a client-side interceptor executed around balanced RPC dispatch.
+    void add_interceptor(std::shared_ptr<ClientInterceptor> interceptor);
+
     void update_endpoints(const std::vector<EndpointConfig>& configs);
     void shutdown();
 
@@ -59,6 +64,18 @@ private:
     struct AttemptInfo;
     struct SchedulerState;
 
+    void invoke_client_interceptors(
+        const std::vector<std::shared_ptr<ClientInterceptor>>& interceptors,
+        std::size_t idx,
+        ClientInterceptorContext& ictx,
+        google::protobuf::Closure* done,
+        const ClientNext& terminal);
+    void start_balanced_call(const google::protobuf::MethodDescriptor* method,
+                             google::protobuf::RpcController* raw_ctrl,
+                             NanoRpcController* nano_ctrl,
+                             const google::protobuf::Message* request,
+                             google::protobuf::Message* response,
+                             google::protobuf::Closure* done);
     std::shared_ptr<Endpoint> pick_endpoint(const std::vector<std::string>& avoid_ids,
                                             const std::string& prefer_id);
     void recover_ejected_endpoints();
@@ -85,6 +102,10 @@ private:
     std::thread scheduler_thread_;
     std::atomic<bool> scheduler_thread_started_{false};
     std::thread::id scheduler_tid_{};
+
+    std::atomic<bool> has_interceptors_{false};
+    std::mutex interceptors_mtx_;
+    std::vector<std::shared_ptr<ClientInterceptor>> interceptors_;
 };
 
 }  // namespace nanorpc::rpc

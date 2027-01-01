@@ -54,6 +54,9 @@ public:
     net::EventLoop* timer_loop(uint64_t seed = 0) const noexcept;
 
     const ConnPoolOptions& options() const noexcept { return opts_; }
+    std::string target_endpoint() const {
+        return server_port_ == 0 ? server_ip_ : (server_ip_ + ":" + std::to_string(server_port_));
+    }
     std::size_t active_connections() const noexcept {
         return active_count_.load(std::memory_order_acquire);
     }

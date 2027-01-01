@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "nanorpc/concurrent/thread_pool.hpp"
 #include "nanorpc/concurrent/work_stealing_pool.hpp"
@@ -16,7 +17,9 @@
 #include "nanorpc/net/tcp_server.hpp"
 #include "nanorpc/rpc/frame_codec.hpp"
 #include "nanorpc/rpc/idempotency_cache.hpp"
+#include "nanorpc/rpc/interceptor.hpp"
 #include "nanorpc/rpc/rate_limiter.hpp"
+#include "nanorpc/rpc/rpc_context.hpp"
 #include "nanorpc/rpc/rpc_controller.hpp"
 
 namespace nanorpc::rpc {
@@ -56,6 +59,10 @@ public:
     // Registers a Protobuf service implementation (caller retains ownership of service).
     void register_service(google::protobuf::Service* service);
 
+    // Appends a server-side interceptor (FIFO registration -> onion execution order).
+    // Must be called before start().
+    void add_interceptor(std::shared_ptr<ServerInterceptor> interceptor);
+
     void start();
     void stop();
 
@@ -66,6 +73,9 @@ public:
     }
     uint64_t rate_limited_requests() const noexcept {
         return rate_limited_requests_.load(std::memory_order_relaxed);
+    }
+    uint64_t deadline_exceeded_requests() const noexcept {
+        return deadline_exceeded_requests_.load(std::memory_order_relaxed);
     }
     uint64_t idempotency_cache_hits() const noexcept {
         return idempotency_cache_hits_.load(std::memory_order_relaxed);
@@ -84,7 +94,12 @@ private:
     };
 
     void on_message(const net::TcpConnectionPtr& conn, net::Buffer* buf);
-    void execute_rpc_request(const net::TcpConnectionPtr& conn, DecodedFrame&& frame);
+    void execute_rpc_request(const net::TcpConnectionPtr& conn,
+                             DecodedFrame&& frame,
+                             Deadline received_at);
+    void invoke_interceptor_chain(std::size_t idx,
+                                  ServerInterceptorContext& ctx,
+                                  const ServerNext& terminal) const;
     void send_error_response(const net::TcpConnectionPtr& conn,
                              uint64_t req_id,
                              ErrorCode code,
@@ -102,10 +117,12 @@ private:
     std::unique_ptr<concurrent::ThreadPool> worker_pool_;
     std::unique_ptr<concurrent::WorkStealingPool> work_stealing_pool_;
     std::unordered_map<std::string, ServiceEntry> services_;
+    std::vector<std::shared_ptr<ServerInterceptor>> interceptors_;
     std::unique_ptr<TokenBucketLimiter> rate_limiter_;
     std::unique_ptr<IdempotencyCache> idempotency_cache_;
     std::atomic<uint64_t> handled_requests_{0};
     std::atomic<uint64_t> rate_limited_requests_{0};
+    std::atomic<uint64_t> deadline_exceeded_requests_{0};
     std::atomic<uint64_t> idempotency_cache_hits_{0};
     std::atomic<uint64_t> idempotency_cache_misses_{0};
 };

@@ -76,7 +76,9 @@ struct BalancedRpcChannel::AttemptInfo {
     bool completed_inline{false};
 };
 
-struct BalancedRpcChannel::BalancedCall {
+struct BalancedRpcChannel::BalancedCall final
+    : public NanoRpcController::CancelTarget,
+      public std::enable_shared_from_this<BalancedCall> {
     const google::protobuf::MethodDescriptor* method{nullptr};
     google::protobuf::RpcController* raw_ctrl{nullptr};
     NanoRpcController* ctrl{nullptr};
@@ -86,6 +88,8 @@ struct BalancedRpcChannel::BalancedCall {
     bool sync{false};
 
     uint32_t timeout_ms{1000};
+    bool has_explicit_timeout{false};
+    std::optional<Deadline> deadline;
     uint32_t max_retries{0};
     uint32_t backoff_ms{30};
     bool idempotent{true};
@@ -101,6 +105,7 @@ struct BalancedRpcChannel::BalancedCall {
     std::vector<std::string> failed_endpoints;
     std::string response_trace_id;
     NanoRpcController::HeaderMap response_headers;
+    std::shared_ptr<NanoRpcController> active_attempt_ctrl;
     bool completed{false};
 
     std::mutex wait_mtx;
@@ -109,6 +114,20 @@ struct BalancedRpcChannel::BalancedCall {
 
     bool is_canceled() const noexcept {
         return (ctrl && ctrl->IsCanceled()) || (raw_ctrl && raw_ctrl->IsCanceled());
+    }
+
+    void on_cancel() override {
+        std::shared_ptr<NanoRpcController> inner;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            inner = active_attempt_ctrl;
+        }
+        if (inner) {
+            inner->StartCancel();
+        } else {
+            BalancedRpcChannel::finalize_call(
+                shared_from_this(), ERR_INTERNAL, "RPC canceled");
+        }
     }
 };
 
@@ -393,6 +412,32 @@ std::shared_ptr<Endpoint> BalancedRpcChannel::pick_endpoint(
     return fallback;
 }
 
+void BalancedRpcChannel::add_interceptor(std::shared_ptr<ClientInterceptor> interceptor) {
+    if (!interceptor) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(interceptors_mtx_);
+    interceptors_.push_back(std::move(interceptor));
+    has_interceptors_.store(true, std::memory_order_release);
+}
+
+void BalancedRpcChannel::invoke_client_interceptors(
+    const std::vector<std::shared_ptr<ClientInterceptor>>& interceptors,
+    std::size_t idx,
+    ClientInterceptorContext& ictx,
+    google::protobuf::Closure* done,
+    const ClientNext& terminal) {
+    if (idx >= interceptors.size()) {
+        terminal(done);
+        return;
+    }
+    interceptors[idx]->intercept(
+        ictx, done,
+        [this, &interceptors, idx, &ictx, &terminal](google::protobuf::Closure* next_done) {
+            invoke_client_interceptors(interceptors, idx + 1, ictx, next_done, terminal);
+        });
+}
+
 void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& call) {
     if (stopped_.load(std::memory_order_acquire)) {
         finalize_call(call, ERR_NETWORK, "BalancedRpcChannel shutting down");
@@ -400,6 +445,10 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
     }
     if (call->is_canceled()) {
         finalize_call(call, ERR_INTERNAL, "RPC canceled");
+        return;
+    }
+    if (call->deadline.has_value() && remaining_ms_until(*call->deadline) == 0) {
+        finalize_call(call, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded before attempt");
         return;
     }
     {
@@ -458,7 +507,29 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
     auto attempt = std::make_shared<AttemptInfo>();
     attempt->ep = ep_state;
     attempt->ctrl = std::make_shared<NanoRpcController>();
-    attempt->ctrl->set_timeout_ms(call->timeout_ms);
+    uint32_t attempt_timeout_ms = call->timeout_ms;
+    if (call->deadline.has_value()) {
+        const uint64_t rem = remaining_ms_until(*call->deadline);
+        if (rem == 0) {
+            {
+                std::lock_guard<std::mutex> lock(ep_state->gate_mtx);
+                --ep_state->active_dispatches;
+                if (ep_state->active_dispatches == 0 && ep_state->shutting_down) {
+                    ep_state->gate_cv.notify_all();
+                }
+            }
+            finalize_call(call, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded before attempt");
+            return;
+        }
+        attempt->ctrl->set_deadline(*call->deadline);
+        if (call->has_explicit_timeout) {
+            attempt_timeout_ms =
+                static_cast<uint32_t>(std::min<uint64_t>(attempt_timeout_ms, rem));
+            attempt->ctrl->set_timeout_ms(attempt_timeout_ms);
+        }
+    } else {
+        attempt->ctrl->set_timeout_ms(attempt_timeout_ms);
+    }
     // Inner retries are always disabled so BalancedRpcChannel retains
     // control for latency/failure reporting and backend failover.
     attempt->ctrl->set_max_retries(0);
@@ -473,6 +544,27 @@ void BalancedRpcChannel::dispatch_attempt(const std::shared_ptr<BalancedCall>& c
         }
     }
     attempt->start_tp = std::chrono::steady_clock::now();
+
+    bool aborted = false;
+    {
+        std::lock_guard<std::mutex> lock(call->mtx);
+        if (call->completed || call->is_canceled()) {
+            aborted = true;
+        } else {
+            call->active_attempt_ctrl = attempt->ctrl;
+        }
+    }
+    if (aborted) {
+        {
+            std::lock_guard<std::mutex> lock(ep_state->gate_mtx);
+            --ep_state->active_dispatches;
+            if (ep_state->active_dispatches == 0 && ep_state->shutting_down) {
+                ep_state->gate_cv.notify_all();
+            }
+        }
+        finalize_call(call, ERR_INTERNAL, "RPC canceled");
+        return;
+    }
 
     lb_->report_start(ep_state->id);
     ep_state->channel->CallMethod(
@@ -555,6 +647,9 @@ void BalancedRpcChannel::on_attempt_done(const std::shared_ptr<BalancedCall>& ca
         call->last_endpoint = ep_id;
         call->response_trace_id = attempt->ctrl->trace_id();
         call->response_headers = attempt->ctrl->response_headers();
+        if (call->active_attempt_ctrl == attempt->ctrl) {
+            call->active_attempt_ctrl.reset();
+        }
         if (!ok) {
             if (std::find(call->failed_endpoints.begin(),
                           call->failed_endpoints.end(),
@@ -572,6 +667,11 @@ void BalancedRpcChannel::on_attempt_done(const std::shared_ptr<BalancedCall>& ca
         return;
     }
 
+    if (code == ERR_DEADLINE_EXCEEDED) {
+        finalize_call(call, ERR_DEADLINE_EXCEEDED, text);
+        return;
+    }
+
     const bool transport_failure = (code == ERR_NETWORK || code == ERR_TIMEOUT);
     if (transport_failure) {
         record_failure(attempt->ep);
@@ -583,16 +683,30 @@ void BalancedRpcChannel::on_attempt_done(const std::shared_ptr<BalancedCall>& ca
     }
 
     bool retry = false;
+    bool deadline_hit = false;
     uint32_t delay_ms = 0;
     {
         std::lock_guard<std::mutex> lock(call->mtx);
         if (!call->completed && transport_failure && call->idempotent &&
             attempts_now <= call->max_retries &&
             !stopped_.load(std::memory_order_acquire)) {
-            retry = true;
             const uint32_t shift = std::min<uint32_t>(attempts_now - 1, 5u);
             delay_ms = call->backoff_ms * (1u << shift);
+            if (call->deadline.has_value() &&
+                (remaining_ms_until(*call->deadline, now) == 0 ||
+                 deadline_after_ms(delay_ms, now) >= *call->deadline)) {
+                deadline_hit = true;
+            } else {
+                retry = true;
+            }
+        } else if (call->deadline.has_value() && remaining_ms_until(*call->deadline, now) == 0) {
+            deadline_hit = true;
         }
+    }
+
+    if (deadline_hit) {
+        finalize_call(call, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded");
+        return;
     }
 
     if (retry) {
@@ -653,6 +767,7 @@ void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call
                                 std::chrono::steady_clock::now() - call->start_tp)
                                 .count();
     if (call->ctrl) {
+        call->ctrl->clear_cancel_target();
         call->ctrl->set_attempts_used(attempts);
         call->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
         call->ctrl->set_request_id(first_req_id);
@@ -681,28 +796,59 @@ void BalancedRpcChannel::finalize_call(const std::shared_ptr<BalancedCall>& call
     }
 }
 
-void BalancedRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
-                                    google::protobuf::RpcController* controller,
-                                    const google::protobuf::Message* request,
-                                    google::protobuf::Message* response,
-                                    google::protobuf::Closure* done) {
-    NanoRpcController fallback_ctrl;
-    NanoRpcController* nano_ctrl = dynamic_cast<NanoRpcController*>(controller);
-    if (done == nullptr && nano_ctrl == nullptr) {
-        nano_ctrl = &fallback_ctrl;
+void BalancedRpcChannel::start_balanced_call(const google::protobuf::MethodDescriptor* method,
+                                             google::protobuf::RpcController* raw_ctrl,
+                                             NanoRpcController* nano_ctrl,
+                                             const google::protobuf::Message* request,
+                                             google::protobuf::Message* response,
+                                             google::protobuf::Closure* done) {
+    const Deadline now = std::chrono::steady_clock::now();
+    const std::optional<Deadline> inherited_deadline = current_deadline();
+    std::optional<Deadline> eff_deadline = inherited_deadline;
+    const uint32_t local_timeout_ms =
+        nano_ctrl ? std::max<uint32_t>(nano_ctrl->timeout_ms(), 1u) : 1000u;
+    const bool explicit_timeout = nano_ctrl ? nano_ctrl->has_explicit_timeout() : false;
+
+    if (nano_ctrl && nano_ctrl->has_deadline()) {
+        const Deadline explicit_dl = *nano_ctrl->deadline();
+        eff_deadline = eff_deadline.has_value() ? std::min(*eff_deadline, explicit_dl)
+                                                : explicit_dl;
+    } else if (nano_ctrl && nano_ctrl->propagate_deadline()) {
+        const Deadline local_dl = deadline_after_ms(local_timeout_ms, now);
+        eff_deadline = eff_deadline.has_value() ? std::min(*eff_deadline, local_dl) : local_dl;
+    } else if (inherited_deadline.has_value() && explicit_timeout) {
+        const Deadline local_dl = deadline_after_ms(local_timeout_ms, now);
+        eff_deadline = std::min(*eff_deadline, local_dl);
+    }
+
+    if (eff_deadline.has_value()) {
+        if (nano_ctrl) {
+            nano_ctrl->set_deadline(*eff_deadline);
+        }
+        if (remaining_ms_until(*eff_deadline, now) == 0) {
+            if (nano_ctrl) {
+                nano_ctrl->set_error(ERR_DEADLINE_EXCEEDED, "RPC deadline already exceeded");
+            } else if (raw_ctrl) {
+                raw_ctrl->SetFailed("RPC deadline already exceeded");
+            }
+            done->Run();
+            return;
+        }
     }
 
     auto call = std::make_shared<BalancedCall>();
     call->method = method;
-    call->raw_ctrl = controller;
+    call->raw_ctrl = raw_ctrl;
     call->ctrl = nano_ctrl;
     call->request = request;
     call->response = response;
     call->done = done;
-    call->sync = (done == nullptr);
-    call->start_tp = std::chrono::steady_clock::now();
+    call->sync = false;
+    call->start_tp = now;
+    call->deadline = eff_deadline;
+    call->has_explicit_timeout = explicit_timeout;
     if (nano_ctrl) {
-        call->timeout_ms = std::max<uint32_t>(nano_ctrl->timeout_ms(), 1u);
+        call->timeout_ms = local_timeout_ms;
         call->max_retries = nano_ctrl->max_retries();
         call->backoff_ms = nano_ctrl->retry_backoff_ms();
         call->idempotent = nano_ctrl->idempotent();
@@ -719,6 +865,10 @@ void BalancedRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* me
         if (!nano_ctrl->request_headers().empty()) {
             call->request_headers = nano_ctrl->request_headers();
         }
+        if (!nano_ctrl->bind_cancel_target(call)) {
+            finalize_call(call, ERR_INTERNAL, "RPC canceled");
+            return;
+        }
     } else {
         const std::string_view inherited = log::current_trace_id();
         if (!inherited.empty()) {
@@ -727,13 +877,65 @@ void BalancedRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* me
     }
 
     dispatch_attempt(call);
+}
 
-    if (call->sync) {
-        std::unique_lock<std::mutex> lock(call->wait_mtx);
-        call->wait_cv.wait(lock, [&call] { return call->wait_done; });
-        if (controller && controller != nano_ctrl && nano_ctrl && nano_ctrl->Failed()) {
+void BalancedRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
+                                    google::protobuf::RpcController* controller,
+                                    const google::protobuf::Message* request,
+                                    google::protobuf::Message* response,
+                                    google::protobuf::Closure* done) {
+    NanoRpcController fallback_ctrl;
+    NanoRpcController* nano_ctrl = dynamic_cast<NanoRpcController*>(controller);
+    const bool use_interceptors = has_interceptors_.load(std::memory_order_acquire);
+
+    auto invoke_call = [&](NanoRpcController* eff_ctrl, google::protobuf::Closure* eff_done) {
+        if (!use_interceptors) {
+            start_balanced_call(method, controller, eff_ctrl, request, response, eff_done);
+            return;
+        }
+        std::vector<std::shared_ptr<ClientInterceptor>> snap;
+        {
+            std::lock_guard<std::mutex> lock(interceptors_mtx_);
+            snap = interceptors_;
+        }
+        if (snap.empty()) {
+            start_balanced_call(method, controller, eff_ctrl, request, response, eff_done);
+            return;
+        }
+        ClientInterceptorContext ictx{method, request, response, eff_ctrl, controller, "balanced"};
+        ClientNext terminal = [&](google::protobuf::Closure* final_done) {
+            start_balanced_call(method, controller, eff_ctrl, request, response, final_done);
+        };
+        invoke_client_interceptors(snap, 0, ictx, eff_done, terminal);
+    };
+
+    if (done == nullptr) {
+        if (!nano_ctrl) {
+            nano_ctrl = &fallback_ctrl;
+        }
+        struct SyncWait {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool done{false};
+        };
+        auto wait_state = std::make_shared<SyncWait>();
+        auto* latch = new AttemptDoneClosure([wait_state] {
+            {
+                std::lock_guard<std::mutex> lock(wait_state->mtx);
+                wait_state->done = true;
+            }
+            wait_state->cv.notify_all();
+        });
+        invoke_call(nano_ctrl, latch);
+        {
+            std::unique_lock<std::mutex> lock(wait_state->mtx);
+            wait_state->cv.wait(lock, [&wait_state] { return wait_state->done; });
+        }
+        if (controller && controller != nano_ctrl && nano_ctrl->Failed()) {
             controller->SetFailed(nano_ctrl->ErrorText());
         }
+    } else {
+        invoke_call(nano_ctrl, done);
     }
 }
 

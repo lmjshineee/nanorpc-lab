@@ -126,11 +126,20 @@ struct NanoRpcChannel::GateGuard {
     ~GateGuard() noexcept { release(); }
 };
 
+void NanoRpcChannel::CallContext::on_cancel() {
+    auto g = gate;
+    if (!channel || !g || !g->try_enter()) {
+        return;
+    }
+    channel->cancel_in_flight(req_id);
+}
+
 NanoRpcChannel::NanoRpcChannel(std::string server_ip,
                                uint16_t server_port,
                                ConnPoolOptions pool_opts)
     : client_id_(generate_client_id()),
       pool_(std::make_shared<ConnPool>(std::move(server_ip), server_port, pool_opts)),
+      endpoint_(pool_->target_endpoint()),
       owns_pool_(true),
       gate_(std::make_shared<CallbackGate>()) {
     auto gate = gate_;
@@ -146,6 +155,7 @@ NanoRpcChannel::NanoRpcChannel(std::string server_ip,
 NanoRpcChannel::NanoRpcChannel(std::shared_ptr<ConnPool> pool)
     : client_id_(generate_client_id()),
       pool_(std::move(pool)),
+      endpoint_(pool_ ? pool_->target_endpoint() : std::string()),
       owns_pool_(false),
       gate_(std::make_shared<CallbackGate>()) {
     auto gate = gate_;
@@ -193,12 +203,60 @@ void NanoRpcChannel::shutdown() {
     }
 }
 
+void NanoRpcChannel::add_interceptor(std::shared_ptr<ClientInterceptor> interceptor) {
+    if (!interceptor) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(interceptors_mtx_);
+    interceptors_.push_back(std::move(interceptor));
+    has_interceptors_.store(true, std::memory_order_release);
+}
+
+void NanoRpcChannel::invoke_client_interceptors(
+    const std::vector<std::shared_ptr<ClientInterceptor>>& interceptors,
+    std::size_t idx,
+    ClientInterceptorContext& ictx,
+    google::protobuf::Closure* done,
+    const ClientNext& terminal) {
+    if (idx >= interceptors.size()) {
+        terminal(done);
+        return;
+    }
+    interceptors[idx]->intercept(
+        ictx, done,
+        [this, &interceptors, idx, &ictx, &terminal](google::protobuf::Closure* next_done) {
+            invoke_client_interceptors(interceptors, idx + 1, ictx, next_done, terminal);
+        });
+}
+
 void NanoRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method,
                                 google::protobuf::RpcController* controller,
                                 const google::protobuf::Message* request,
                                 google::protobuf::Message* response,
                                 google::protobuf::Closure* done) {
     auto* nano_ctrl = dynamic_cast<NanoRpcController*>(controller);
+    const bool use_interceptors = has_interceptors_.load(std::memory_order_acquire);
+
+    auto invoke_call = [&](NanoRpcController* eff_ctrl, google::protobuf::Closure* eff_done) {
+        if (!use_interceptors) {
+            start_async_call(method, controller, eff_ctrl, request, response, eff_done);
+            return;
+        }
+        std::vector<std::shared_ptr<ClientInterceptor>> snap;
+        {
+            std::lock_guard<std::mutex> lock(interceptors_mtx_);
+            snap = interceptors_;
+        }
+        if (snap.empty()) {
+            start_async_call(method, controller, eff_ctrl, request, response, eff_done);
+            return;
+        }
+        ClientInterceptorContext ictx{method, request, response, eff_ctrl, controller, endpoint_};
+        ClientNext terminal = [&](google::protobuf::Closure* final_done) {
+            start_async_call(method, controller, eff_ctrl, request, response, final_done);
+        };
+        invoke_client_interceptors(snap, 0, ictx, eff_done, terminal);
+    };
 
     if (done == nullptr) {
         NanoRpcController fallback_ctrl;
@@ -206,13 +264,13 @@ void NanoRpcChannel::CallMethod(const google::protobuf::MethodDescriptor* method
             nano_ctrl = &fallback_ctrl;
         }
         SyncLatchClosure latch(acquire_thread_local_sync_state());
-        start_async_call(method, controller, nano_ctrl, request, response, &latch);
+        invoke_call(nano_ctrl, &latch);
         latch.wait();
         if (controller && controller != nano_ctrl && nano_ctrl->Failed()) {
             controller->SetFailed(nano_ctrl->ErrorText());
         }
     } else {
-        start_async_call(method, controller, nano_ctrl, request, response, done);
+        invoke_call(nano_ctrl, done);
     }
 }
 
@@ -246,6 +304,41 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
         return;
     }
 
+    if ((ctrl && ctrl->IsCanceled()) || (raw_ctrl && raw_ctrl->IsCanceled())) {
+        gate_guard.release();
+        fail_early(ERR_INTERNAL, "RPC canceled");
+        return;
+    }
+
+    const Deadline now = std::chrono::steady_clock::now();
+    const std::optional<Deadline> inherited_deadline = current_deadline();
+    std::optional<Deadline> eff_deadline = inherited_deadline;
+    const uint32_t local_timeout_ms = ctrl ? std::max<uint32_t>(ctrl->timeout_ms(), 1u) : 1000u;
+    const bool explicit_timeout = ctrl ? ctrl->has_explicit_timeout() : false;
+
+    if (ctrl && ctrl->has_deadline()) {
+        const Deadline explicit_dl = *ctrl->deadline();
+        eff_deadline = eff_deadline.has_value() ? std::min(*eff_deadline, explicit_dl)
+                                                : explicit_dl;
+    } else if (ctrl && ctrl->propagate_deadline()) {
+        const Deadline local_dl = deadline_after_ms(local_timeout_ms, now);
+        eff_deadline = eff_deadline.has_value() ? std::min(*eff_deadline, local_dl) : local_dl;
+    } else if (inherited_deadline.has_value() && explicit_timeout) {
+        const Deadline local_dl = deadline_after_ms(local_timeout_ms, now);
+        eff_deadline = std::min(*eff_deadline, local_dl);
+    }
+
+    if (eff_deadline.has_value()) {
+        if (ctrl) {
+            ctrl->set_deadline(*eff_deadline);
+        }
+        if (remaining_ms_until(*eff_deadline, now) == 0) {
+            gate_guard.release();
+            fail_early(ERR_DEADLINE_EXCEEDED, "RPC deadline already exceeded");
+            return;
+        }
+    }
+
     std::string serialized_req;
     if (!request->SerializeToString(&serialized_req)) {
         gate_guard.release();
@@ -264,8 +357,10 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
     }
 
     auto ctx = std::make_shared<CallContext>();
+    ctx->channel = this;
+    ctx->gate = gate_;
     ctx->req_id = req_id;
-    ctx->start_tp = std::chrono::steady_clock::now();
+    ctx->start_tp = now;
     ctx->service_name = std::string(method->service()->name());
     ctx->method_name = std::string(method->name());
     ctx->req_body = std::move(serialized_req);
@@ -273,9 +368,11 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
     ctx->raw_ctrl = raw_ctrl;
     ctx->ctrl = ctrl;
     ctx->done = done;
+    ctx->timeout_ms = local_timeout_ms;
+    ctx->has_explicit_timeout = explicit_timeout;
+    ctx->deadline = eff_deadline;
 
     if (ctrl) {
-        ctx->timeout_ms = std::max<uint32_t>(ctrl->timeout_ms(), 1u);
         ctx->max_retries = ctrl->max_retries();
         ctx->backoff_ms = ctrl->retry_backoff_ms();
         ctx->idempotent = ctrl->idempotent();
@@ -312,6 +409,19 @@ void NanoRpcChannel::start_async_call(const google::protobuf::MethodDescriptor* 
         shard.map[req_id] = ctx;
     }
 
+    if (ctrl && !ctrl->bind_cancel_target(ctx)) {
+        auto& shard = shard_for(req_id);
+        bool erased = false;
+        {
+            std::lock_guard<std::mutex> lock(shard.mtx);
+            erased = (shard.map.erase(req_id) > 0);
+        }
+        if (erased) {
+            fail_call(ctx, ERR_INTERNAL, "RPC canceled", &gate_guard);
+        }
+        return;
+    }
+
     dispatch_attempt(ctx, &gate_guard);
 }
 
@@ -326,16 +436,41 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx,
         prev_attempt = ctx->attempt;
     }
 
+    uint32_t wait_conn_ms = 0;
     const uint32_t approx_attempt = prev_attempt + 1;
-    const uint32_t wait_conn_ms = (approx_attempt == 1)
-                                      ? std::min<uint32_t>(ctx->timeout_ms / 2, 200u)
-                                      : 0u;
+    if (ctx->deadline.has_value()) {
+        const uint64_t rem_ms = remaining_ms_until(*ctx->deadline);
+        if (rem_ms == 0) {
+            auto& shard = shard_for(ctx->req_id);
+            bool erased = false;
+            {
+                std::lock_guard<std::mutex> lock(shard.mtx);
+                erased = (shard.map.erase(ctx->req_id) > 0);
+            }
+            if (erased) {
+                total_timeouts_.fetch_add(1, std::memory_order_relaxed);
+                fail_call(ctx, ERR_DEADLINE_EXCEEDED, "RPC deadline exceeded before attempt",
+                          active_guard);
+            }
+            return;
+        }
+        if (approx_attempt == 1) {
+            const uint64_t base_ms = ctx->has_explicit_timeout
+                                         ? std::min<uint64_t>(ctx->timeout_ms, rem_ms)
+                                         : rem_ms;
+            wait_conn_ms = static_cast<uint32_t>(std::min<uint64_t>(base_ms / 2, 200u));
+        }
+    } else if (approx_attempt == 1) {
+        wait_conn_ms = std::min<uint32_t>(ctx->timeout_ms / 2, 200u);
+    }
+
     auto conn = pool_->acquire_connection(wait_conn_ms);
     const bool has_conn = (conn && conn->connected());
 
     std::string wire;
     std::string encode_err;
     bool canceled = false;
+    bool deadline_exceeded = false;
     uint32_t cur_attempt = 0;
     net::TimerId tid = 0;
     net::EventLoop* target_loop = nullptr;
@@ -349,55 +484,99 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx,
         if ((ctx->ctrl && ctx->ctrl->IsCanceled()) ||
             (ctx->raw_ctrl && ctx->raw_ctrl->IsCanceled())) {
             ctx->completed = true;
+            ctx->finished_fast.store(true, std::memory_order_release);
             canceled = true;
             cur_attempt = ctx->attempt;
         } else {
-            cur_attempt = ++ctx->attempt;
-            RpcMeta meta;
-            meta.set_msg_type(MSG_REQUEST);
-            meta.set_service_name(ctx->service_name);
-            meta.set_method_name(ctx->method_name);
-            meta.set_attempt(cur_attempt);
-            meta.set_idempotent(ctx->idempotent);
-            meta.set_client_id(client_id_);
-            if (!ctx->trace_id.empty()) {
-                meta.set_trace_id(ctx->trace_id);
-            }
-            if (!ctx->request_headers.empty()) {
-                auto* hdrs = meta.mutable_headers();
-                for (const auto& kv : ctx->request_headers) {
-                    (*hdrs)[kv.first] = kv.second;
+            const Deadline now = std::chrono::steady_clock::now();
+            uint64_t wire_timeout_ms = 0;
+            if (ctx->deadline.has_value()) {
+                const uint64_t rem_ms = remaining_ms_until(*ctx->deadline, now);
+                if (rem_ms == 0) {
+                    ctx->completed = true;
+                    ctx->finished_fast.store(true, std::memory_order_release);
+                    deadline_exceeded = true;
+                    cur_attempt = ctx->attempt;
+                } else {
+                    wire_timeout_ms = ctx->has_explicit_timeout
+                                          ? std::min<uint64_t>(ctx->timeout_ms, rem_ms)
+                                          : rem_ms;
+                    wire_timeout_ms = std::max<uint64_t>(wire_timeout_ms, 1u);
                 }
             }
 
-            try {
-                wire = FrameCodec::encode(
-                    ctx->req_id, meta, ctx->req_body, pool_->options().enable_crc);
-            } catch (const std::exception& e) {
-                ctx->completed = true;
-                encode_err = e.what();
-            }
+            if (!deadline_exceeded) {
+                cur_attempt = ++ctx->attempt;
+                RpcMeta meta;
+                meta.set_msg_type(MSG_REQUEST);
+                meta.set_service_name(ctx->service_name);
+                meta.set_method_name(ctx->method_name);
+                meta.set_attempt(cur_attempt);
+                meta.set_idempotent(ctx->idempotent);
+                meta.set_client_id(client_id_);
+                if (!ctx->trace_id.empty()) {
+                    meta.set_trace_id(ctx->trace_id);
+                }
+                if (wire_timeout_ms > 0) {
+                    meta.set_timeout_ms(wire_timeout_ms);
+                }
+                if (!ctx->request_headers.empty()) {
+                    auto* hdrs = meta.mutable_headers();
+                    for (const auto& kv : ctx->request_headers) {
+                        (*hdrs)[kv.first] = kv.second;
+                    }
+                }
 
-            if (encode_err.empty()) {
-                target_loop = has_conn ? conn->get_loop() : pool_->timer_loop(ctx->req_id);
-                ctx->timer_loop = target_loop;
-                tid = net::TimerQueue::allocate_id();
-                ctx->timer_id = tid;
-                exp = net::TimerQueue::add_duration_clamped(
-                    std::chrono::steady_clock::now(), std::chrono::milliseconds(ctx->timeout_ms));
+                try {
+                    wire = FrameCodec::encode(
+                        ctx->req_id, meta, ctx->req_body, pool_->options().enable_crc);
+                } catch (const std::exception& e) {
+                    ctx->completed = true;
+                    ctx->finished_fast.store(true, std::memory_order_release);
+                    encode_err = e.what();
+                }
+
+                if (encode_err.empty()) {
+                    target_loop = has_conn ? conn->get_loop() : pool_->timer_loop(ctx->req_id);
+                    ctx->timer_loop = target_loop;
+                    tid = net::TimerQueue::allocate_id();
+                    ctx->timer_id = tid;
+                    if (ctx->deadline.has_value()) {
+                        if (ctx->has_explicit_timeout) {
+                            const net::Timestamp attempt_exp =
+                                net::TimerQueue::add_duration_clamped(
+                                    now, std::chrono::milliseconds(ctx->timeout_ms));
+                            exp = std::min(attempt_exp, *ctx->deadline);
+                        } else {
+                            exp = *ctx->deadline;
+                        }
+                    } else {
+                        exp = net::TimerQueue::add_duration_clamped(
+                            now, std::chrono::milliseconds(ctx->timeout_ms));
+                    }
+                }
             }
         }
     }
 
-    if (canceled || !encode_err.empty()) {
+    if (canceled || deadline_exceeded || !encode_err.empty()) {
         auto& shard = shard_for(ctx->req_id);
         {
             std::lock_guard<std::mutex> lock(shard.mtx);
             shard.map.erase(ctx->req_id);
         }
-        const ErrorCode code = canceled ? ERR_INTERNAL : ERR_BAD_REQUEST;
-        const std::string reason = canceled ? "RPC canceled" : encode_err;
+        ErrorCode code = ERR_BAD_REQUEST;
+        std::string reason = encode_err;
+        if (canceled) {
+            code = ERR_INTERNAL;
+            reason = "RPC canceled";
+        } else if (deadline_exceeded) {
+            total_timeouts_.fetch_add(1, std::memory_order_relaxed);
+            code = ERR_DEADLINE_EXCEEDED;
+            reason = "RPC deadline exceeded before attempt";
+        }
         if (ctx->ctrl) {
+            ctx->ctrl->clear_cancel_target();
             ctx->ctrl->set_attempts_used(cur_attempt);
             ctx->ctrl->set_error(code, reason);
         } else if (ctx->raw_ctrl) {
@@ -415,14 +594,20 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx,
     }
 
     auto gate = gate_;
+    std::weak_ptr<CallContext> weak_ctx = ctx;
     if (has_conn && target_loop) {
         // Fused timer arming + socket send on conn's own EventLoop:
         // Cuts cross-thread queue_in_loop calls in half and ensures response-side cancel_timer runs in-loop!
         const uint64_t req_id = ctx->req_id;
         target_loop->run_in_loop(
-            [this, gate, conn, target_loop, tid, exp, req_id, cur_attempt,
+            [this, gate, weak_ctx, conn, target_loop, tid, exp, req_id, cur_attempt,
              buf = std::move(wire)]() mutable {
                 if (!gate->try_enter()) {
+                    return;
+                }
+                auto live = weak_ctx.lock();
+                if (!live || live->finished_fast.load(std::memory_order_acquire)) {
+                    gate->exit();
                     return;
                 }
                 target_loop->add_timer_with_id_in_loop(
@@ -443,26 +628,29 @@ void NanoRpcChannel::dispatch_attempt(const std::shared_ptr<CallContext>& ctx,
             erased = (shard.map.erase(ctx->req_id) > 0);
         }
         if (erased) {
-            if (active_guard) {
-                active_guard->release();
-            }
-            fail_call(ctx, ERR_NETWORK, "No healthy connection to RPC server");
+            fail_call(ctx, ERR_NETWORK, "No healthy connection to RPC server", active_guard);
         }
     } else {
         const uint64_t req_id = ctx->req_id;
-        target_loop->run_in_loop([this, gate, target_loop, tid, exp, req_id, cur_attempt] {
-            if (!gate->try_enter()) {
-                return;
-            }
-            target_loop->add_timer_with_id_in_loop(
-                tid, exp, [this, gate, req_id, cur_attempt] {
-                    if (!gate->try_enter()) {
-                        return;
-                    }
-                    handle_timeout(req_id, cur_attempt);
-                });
-            gate->exit();
-        });
+        target_loop->run_in_loop(
+            [this, gate, weak_ctx, target_loop, tid, exp, req_id, cur_attempt] {
+                if (!gate->try_enter()) {
+                    return;
+                }
+                auto live = weak_ctx.lock();
+                if (!live || live->finished_fast.load(std::memory_order_acquire)) {
+                    gate->exit();
+                    return;
+                }
+                target_loop->add_timer_with_id_in_loop(
+                    tid, exp, [this, gate, req_id, cur_attempt] {
+                        if (!gate->try_enter()) {
+                            return;
+                        }
+                        handle_timeout(req_id, cur_attempt);
+                    });
+                gate->exit();
+            });
     }
 }
 
@@ -494,6 +682,7 @@ void NanoRpcChannel::on_inbound_frame(DecodedFrame&& frame) {
             return;
         }
         ctx->completed = true;
+        ctx->finished_fast.store(true, std::memory_order_release);
         tid = ctx->timer_id;
         ctx->timer_id = 0;
         timer_loop = ctx->timer_loop;
@@ -509,6 +698,7 @@ void NanoRpcChannel::on_inbound_frame(DecodedFrame&& frame) {
                                 .count();
 
     if (ctx->ctrl) {
+        ctx->ctrl->clear_cancel_target();
         ctx->ctrl->set_attempts_used(attempts);
         ctx->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
         if (!frame.meta.trace_id().empty() && ctx->ctrl->trace_id().empty()) {
@@ -558,6 +748,7 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
 
     bool retry_immediately = false;
     bool terminal_timeout = false;
+    ErrorCode terminal_code = ERR_TIMEOUT;
     uint32_t attempts = 0;
     auto gate = gate_;
 
@@ -567,14 +758,24 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
             return;
         }
         ctx->timer_id = 0;
+        const Deadline now = std::chrono::steady_clock::now();
+        const bool deadline_expired =
+            ctx->deadline.has_value() && remaining_ms_until(*ctx->deadline, now) == 0;
         const bool can_retry =
-            (ctx->attempt <= ctx->max_retries) && ctx->idempotent &&
+            !deadline_expired && (ctx->attempt <= ctx->max_retries) && ctx->idempotent &&
             !stopped_.load(std::memory_order_acquire);
 
         if (can_retry) {
             const uint32_t shift = std::min<uint32_t>(expected_attempt - 1, 5u);
             const uint32_t delay_ms = ctx->backoff_ms * (1u << shift);
-            if (delay_ms == 0 || !ctx->timer_loop) {
+            if (ctx->deadline.has_value() &&
+                deadline_after_ms(delay_ms, now) >= *ctx->deadline) {
+                ctx->completed = true;
+                ctx->finished_fast.store(true, std::memory_order_release);
+                attempts = ctx->attempt;
+                terminal_timeout = true;
+                terminal_code = ERR_DEADLINE_EXCEEDED;
+            } else if (delay_ms == 0 || !ctx->timer_loop) {
                 retry_immediately = true;
             } else {
                 ctx->timer_id = ctx->timer_loop->run_after(
@@ -589,8 +790,13 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
             }
         } else {
             ctx->completed = true;
+            ctx->finished_fast.store(true, std::memory_order_release);
             attempts = ctx->attempt;
             terminal_timeout = true;
+            if (deadline_expired ||
+                (ctx->deadline.has_value() && !ctx->has_explicit_timeout)) {
+                terminal_code = ERR_DEADLINE_EXCEEDED;
+            }
         }
     }
 
@@ -610,11 +816,14 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
                                     std::chrono::steady_clock::now() - ctx->start_tp)
                                     .count();
         const std::string reason =
-            "RPC timeout after " + std::to_string(attempts) + " attempt(s)";
+            (terminal_code == ERR_DEADLINE_EXCEEDED)
+                ? ("RPC deadline exceeded after " + std::to_string(attempts) + " attempt(s)")
+                : ("RPC timeout after " + std::to_string(attempts) + " attempt(s)");
         if (ctx->ctrl) {
+            ctx->ctrl->clear_cancel_target();
             ctx->ctrl->set_attempts_used(attempts);
             ctx->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
-            ctx->ctrl->set_error(ERR_TIMEOUT, reason);
+            ctx->ctrl->set_error(terminal_code, reason);
         } else if (ctx->raw_ctrl) {
             ctx->raw_ctrl->SetFailed(reason);
         }
@@ -623,9 +832,27 @@ void NanoRpcChannel::handle_timeout(uint64_t req_id, uint32_t expected_attempt) 
     }
 }
 
+void NanoRpcChannel::cancel_in_flight(uint64_t req_id) {
+    GateGuard gate_guard(gate_.get());
+
+    std::shared_ptr<CallContext> ctx;
+    {
+        auto& shard = shard_for(req_id);
+        std::lock_guard<std::mutex> lock(shard.mtx);
+        auto it = shard.map.find(req_id);
+        if (it == shard.map.end()) {
+            return;
+        }
+        ctx = std::move(it->second);
+        shard.map.erase(it);
+    }
+    fail_call(ctx, ERR_INTERNAL, "RPC canceled", &gate_guard);
+}
+
 void NanoRpcChannel::fail_call(const std::shared_ptr<CallContext>& ctx,
                                ErrorCode code,
-                               const std::string& reason) {
+                               const std::string& reason,
+                               GateGuard* active_guard) {
     net::TimerId tid = 0;
     net::EventLoop* timer_loop = nullptr;
     uint32_t attempts = 0;
@@ -635,6 +862,7 @@ void NanoRpcChannel::fail_call(const std::shared_ptr<CallContext>& ctx,
             return;
         }
         ctx->completed = true;
+        ctx->finished_fast.store(true, std::memory_order_release);
         tid = ctx->timer_id;
         ctx->timer_id = 0;
         timer_loop = ctx->timer_loop;
@@ -647,11 +875,15 @@ void NanoRpcChannel::fail_call(const std::shared_ptr<CallContext>& ctx,
                                 std::chrono::steady_clock::now() - ctx->start_tp)
                                 .count();
     if (ctx->ctrl) {
+        ctx->ctrl->clear_cancel_target();
         ctx->ctrl->set_attempts_used(attempts);
         ctx->ctrl->set_latency_us(static_cast<uint64_t>(std::max<int64_t>(elapsed_us, 0)));
         ctx->ctrl->set_error(code, reason);
     } else if (ctx->raw_ctrl) {
         ctx->raw_ctrl->SetFailed(reason);
+    }
+    if (active_guard) {
+        active_guard->release();
     }
     ctx->done->Run();
 }

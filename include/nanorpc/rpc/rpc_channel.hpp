@@ -9,10 +9,14 @@
 #include <google/protobuf/service.h>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "nanorpc/rpc/conn_pool.hpp"
+#include "nanorpc/rpc/interceptor.hpp"
+#include "nanorpc/rpc/rpc_context.hpp"
 #include "nanorpc/rpc/rpc_controller.hpp"
 
 namespace nanorpc::rpc {
@@ -36,6 +40,9 @@ public:
                     google::protobuf::Message* response,
                     google::protobuf::Closure* done) override;
 
+    // Appends a client-side interceptor (FIFO registration -> onion execution order).
+    void add_interceptor(std::shared_ptr<ClientInterceptor> interceptor);
+
     void shutdown();
 
     ConnPool* pool() const noexcept { return pool_.get(); }
@@ -48,7 +55,9 @@ private:
     struct CallbackGate;
     struct GateGuard;
 
-    struct CallContext {
+    struct CallContext final : public NanoRpcController::CancelTarget {
+        NanoRpcChannel* channel{nullptr};
+        std::shared_ptr<CallbackGate> gate;
         uint64_t req_id{0};
         std::chrono::steady_clock::time_point start_tp;
         std::string service_name;
@@ -63,6 +72,8 @@ private:
         google::protobuf::Closure* done{nullptr};
 
         uint32_t timeout_ms{1000};
+        bool has_explicit_timeout{false};
+        std::optional<Deadline> deadline;
         uint32_t max_retries{0};
         uint32_t backoff_ms{30};
         bool idempotent{true};
@@ -73,6 +84,9 @@ private:
         uint32_t attempt{0};
         net::TimerId timer_id{0};
         bool completed{false};
+        std::atomic<bool> finished_fast{false};
+
+        void on_cancel() override;
     };
 
     static constexpr std::size_t kNumShards = 16;
@@ -85,6 +99,13 @@ private:
         return shards_[static_cast<std::size_t>(req_id & (kNumShards - 1))];
     }
 
+    void invoke_client_interceptors(
+        const std::vector<std::shared_ptr<ClientInterceptor>>& interceptors,
+        std::size_t idx,
+        ClientInterceptorContext& ictx,
+        google::protobuf::Closure* done,
+        const ClientNext& terminal);
+
     void start_async_call(const google::protobuf::MethodDescriptor* method,
                           google::protobuf::RpcController* raw_ctrl,
                           NanoRpcController* ctrl,
@@ -96,16 +117,23 @@ private:
                           GateGuard* active_guard = nullptr);
     void on_inbound_frame(DecodedFrame&& frame);
     void handle_timeout(uint64_t req_id, uint32_t expected_attempt);
+    void cancel_in_flight(uint64_t req_id);
     void fail_call(const std::shared_ptr<CallContext>& ctx,
                    ErrorCode code,
-                   const std::string& reason);
+                   const std::string& reason,
+                   GateGuard* active_guard = nullptr);
 
     const uint64_t client_id_;
     std::shared_ptr<ConnPool> pool_;
+    std::string endpoint_;
     bool owns_pool_{false};
     std::mutex shutdown_mtx_;
     std::atomic<bool> stopped_{false};
     std::shared_ptr<CallbackGate> gate_;
+
+    std::atomic<bool> has_interceptors_{false};
+    std::mutex interceptors_mtx_;
+    std::vector<std::shared_ptr<ClientInterceptor>> interceptors_;
 
     std::array<Shard, kNumShards> shards_;
     std::atomic<uint64_t> next_req_id_{1};

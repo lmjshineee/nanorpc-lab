@@ -18,6 +18,7 @@ enum ErrorCode {
   ERR_NETWORK = 6;
   ERR_CRC_MISMATCH = 7;
   ERR_RATE_LIMITED = 8;
+  ERR_DEADLINE_EXCEEDED = 9;
 }
 
 message RpcMeta {
@@ -31,4 +32,5 @@ message RpcMeta {
   uint64 client_id = 8;
   string trace_id = 9;
   map<string, string> headers = 10;
+  uint64 timeout_ms = 11;
 }
