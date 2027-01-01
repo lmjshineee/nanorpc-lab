@@ -96,36 +96,55 @@ struct TestServerHandle {
     ~TestServerHandle() { stop(); }
 };
 
+struct SignalLatch {
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool ready{false};
+
+    void signal() {
+        std::lock_guard<std::mutex> lock(mtx);
+        ready = true;
+        cv.notify_all();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lock(mtx);
+        cv.wait(lock, [this] { return ready; });
+    }
+
+    template <typename Rep, typename Period>
+    bool wait_for(std::chrono::duration<Rep, Period> dur) {
+        std::unique_lock<std::mutex> lock(mtx);
+        return cv.wait_for(lock, dur, [this] { return ready; });
+    }
+};
+
 std::unique_ptr<TestServerHandle> start_server(
     google::protobuf::Service* service,
     RpcServerOptions opts = {},
-    const std::vector<std::shared_ptr<nanorpc::rpc::ServerInterceptor>>& interceptors = {}) {
+    std::vector<std::shared_ptr<nanorpc::rpc::ServerInterceptor>> interceptors = {}) {
     auto handle = std::make_unique<TestServerHandle>();
-    std::mutex mtx;
-    std::condition_variable cv;
-    bool ready = false;
+    auto ready_latch = std::make_shared<SignalLatch>();
+    TestServerHandle* h = handle.get();
 
-    handle->thread = std::thread([&] {
-        handle->loop = std::make_unique<EventLoop>();
-        opts.listen_ip = "127.0.0.1";
-        opts.listen_port = 0;
-        handle->server = std::make_unique<RpcServer>(handle->loop.get(), opts);
-        handle->server->register_service(service);
-        for (const auto& interceptor : interceptors) {
-            handle->server->add_interceptor(interceptor);
-        }
-        handle->server->start();
-        handle->port = handle->server->port();
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            ready = true;
-        }
-        cv.notify_one();
-        handle->loop->loop();
-    });
+    handle->thread = std::thread(
+        [h, service, opts = std::move(opts), interceptors = std::move(interceptors),
+         ready_latch]() mutable {
+            h->loop = std::make_unique<EventLoop>();
+            opts.listen_ip = "127.0.0.1";
+            opts.listen_port = 0;
+            h->server = std::make_unique<RpcServer>(h->loop.get(), opts);
+            h->server->register_service(service);
+            for (const auto& interceptor : interceptors) {
+                h->server->add_interceptor(interceptor);
+            }
+            h->server->start();
+            h->port = h->server->port();
+            ready_latch->signal();
+            h->loop->loop();
+        });
 
-    std::unique_lock<std::mutex> lock(mtx);
-    cv.wait(lock, [&] { return ready; });
+    ready_latch->wait();
     assert(handle->port > 0);
     return handle;
 }
@@ -567,21 +586,11 @@ void run_client_interceptor_suite(ChannelT& channel, EchoTestService& svc, const
         EchoRequest req;
         req.set_payload("async-msg");
         EchoResponse resp;
-        std::mutex wm;
-        std::condition_variable wcv;
-        bool done_flag = false;
-
-        stub.Echo(&ctrl, &req, &resp, new LambdaClosure([&] {
-            {
-                std::lock_guard<std::mutex> lock(wm);
-                done_flag = true;
-            }
-            wcv.notify_one();
+        auto done_latch = std::make_shared<SignalLatch>();
+        stub.Echo(&ctrl, &req, &resp, new LambdaClosure([done_latch] {
+            done_latch->signal();
         }));
-        {
-            std::unique_lock<std::mutex> lock(wm);
-            assert(wcv.wait_for(lock, 3s, [&] { return done_flag; }));
-        }
+        assert(done_latch->wait_for(3s));
         assert(!ctrl.Failed());
         assert(resp.payload() == "client-ic-svc:async-msg");
         std::lock_guard<std::mutex> lock(log_mtx);
@@ -781,15 +790,9 @@ void test_server_queue_wait_deadline_short_circuit() {
     r1.set_payload("blocker");
     r1.set_simulated_delay_ms(280);
     EchoResponse resp1;
-    std::mutex m1;
-    std::condition_variable cv1;
-    bool d1 = false;
-    stub.Echo(&c1, &r1, &resp1, new LambdaClosure([&] {
-        {
-            std::lock_guard<std::mutex> lock(m1);
-            d1 = true;
-        }
-        cv1.notify_one();
+    auto latch1 = std::make_shared<SignalLatch>();
+    stub.Echo(&c1, &r1, &resp1, new LambdaClosure([latch1] {
+        latch1->signal();
     }));
 
     // Give req #1 time to enter the single worker thread.
@@ -808,10 +811,7 @@ void test_server_queue_wait_deadline_short_circuit() {
     assert(c2.error_code() == ERR_DEADLINE_EXCEEDED);
 
     // Wait for req #1 to complete and for worker to drain req #2.
-    {
-        std::unique_lock<std::mutex> lock(m1);
-        assert(cv1.wait_for(lock, 3s, [&] { return d1; }));
-    }
+    assert(latch1->wait_for(3s));
     assert(!c1.Failed());
 
     for (int i = 0; i < 30 && srv->server->deadline_exceeded_requests() == 0; ++i) {
@@ -980,23 +980,14 @@ void test_active_inflight_cancellation() {
         areq.set_simulated_delay_ms(2500);
         EchoResponse aresp;
 
-        std::mutex am;
-        std::condition_variable acv;
-        bool adone = false;
+        auto async_latch = std::make_shared<SignalLatch>();
         const auto at0 = std::chrono::steady_clock::now();
-        stub.Echo(&actrl, &areq, &aresp, new LambdaClosure([&] {
-            {
-                std::lock_guard<std::mutex> lock(am);
-                adone = true;
-            }
-            acv.notify_one();
+        stub.Echo(&actrl, &areq, &aresp, new LambdaClosure([async_latch] {
+            async_latch->signal();
         }));
         std::this_thread::sleep_for(70ms);
         actrl.StartCancel();
-        {
-            std::unique_lock<std::mutex> lock(am);
-            assert(acv.wait_for(lock, 1s, [&] { return adone; }));
-        }
+        assert(async_latch->wait_for(1s));
         const auto aelapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - at0)
                                      .count();
